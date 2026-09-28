@@ -193,7 +193,7 @@ RS;
         $mutable = array_values(array_filter($this->vars, fn($v) => $v[0] === 'v'));
         $target = $mutable ? $mutable[mt_rand(0, count($mutable) - 1)] : null;
         $n = count($this->vars);
-        switch ($target === null ? 0 : mt_rand(0, 19)) {
+        switch ($target === null ? 0 : mt_rand(0, 22)) {
             case 7:
                 // a closure capturing a variable
                 return "    let c$n = |z: i32| (z * " . mt_rand(-9, 9) . " + $target) % 10007;\n"
@@ -245,6 +245,21 @@ RS;
                 // match on an Option
                 return "    $target = match pick(" . $this->expr(1, $fn_index) . ") {\n        Some(q) => (q - $target) % 10007,\n"
                      . "        None => $target,\n    };\n";
+            case 20:
+                // shadowing
+                return "    let s$n = " . $this->expr(1, $fn_index) . ";\n    let s$n = (s$n * 2) % 10007;\n"
+                     . "    $target = ($target + s$n) % 10007;\n";
+            // (a block as an expression, `v = { let z = ..; z + 1 };`, is not
+            // generated: the back end does not support it yet)
+            case 21:
+                // loop with break
+                return "    let mut l$n = 0;\n    loop {\n        l$n += 1;\n        if l$n > " . mt_rand(0, 4) . " {\n            break;\n        }\n"
+                     . "        $target = ($target + l$n) % 10007;\n    }\n";
+            case 22:
+                // an else-if chain
+                return "    if " . $this->cond($fn_index) . " {\n        $target = " . $this->expr(1, $fn_index) . ";\n"
+                     . "    } else if " . $this->cond($fn_index) . " {\n        $target = " . $this->expr(1, $fn_index) . ";\n"
+                     . "    } else {\n        $target = ($target + 1) % 10007;\n    }\n";
         }
         switch ($target === null ? 0 : mt_rand(0, 7)) {
             case 3:
