@@ -42,7 +42,7 @@ if (!file_exists($theirs_file)) {
 }
 $t0 = hrtime(true);
 $theirs_tokens = (new Lexer(file_get_contents($theirs_file)))->tokenize();
-$theirs = (new SynParser($theirs_tokens))->parseFile();
+$theirs = dropDerived((new SynParser($theirs_tokens))->parseFile(), $theirs_tokens);
 
 // ---- ours ------------------------------------------------------------------
 $x = new CrateExpander();
@@ -54,6 +54,7 @@ $ours = (new SynParser($ours_tokens))->parseFile();
 // ---- compare -----------------------------------------------------------------
 $stats = ['full_equal' => 0, 'full_differ' => 0, 'signature_equal' => 0, 'misaligned' => 0, 'modules' => 0];
 $problems = [];
+$held_by = [];
 compareItems($ours['items'], $theirs['items'], 'crate');
 
 printf("core: rustc's expansion %s lines; ours %s tokens (%.1fs)\n",
@@ -64,6 +65,11 @@ printf("items identical to rustc's:        %6d\n", $stats['full_equal']);
 printf("items matching by kind and name:   %6d  (hold built-in macros)\n", $stats['signature_equal']);
 printf("items that differ:                 %6d\n", $stats['full_differ']);
 printf("modules where the items misalign:  %6d\n", $stats['misaligned']);
+if ($held_by) {
+    arsort($held_by);
+    echo "\nWhat keeps items to a name-only comparison (items per macro):\n  ";
+    echo implode(', ', array_map(fn($m, $n) => "$m $n", array_keys(array_slice($held_by, 0, 16)), array_slice($held_by, 0, 16))), "\n";
+}
 if ($problems) {
     echo "\nFirst differences:\n";
     foreach (array_slice($problems, 0, $verbose ? 200 : 12) as $p) echo "  $p\n";
@@ -90,6 +96,8 @@ function compareItems(array $ours, array $theirs, string $path): void {
         }
         if (in_array($a['k'], ['MacroRules', 'Macro2'], true) || containsMacro($a)) {
             $stats['signature_equal']++;
+            global $held_by;
+            foreach (macroNames($a) as $m) $held_by[$m] = ($held_by[$m] ?? 0) + 1;
             continue;
         }
         $diff = firstDifference(canon($a, $ours_tokens), canon($b, $theirs_tokens), $path . '::' . signature($a, $ours_tokens));
@@ -113,6 +121,20 @@ function signature(array $item, array $tokens): string {
     return $item['k'] . ($name !== null ? " $name" : '');
 }
 
+// Derive output inside blocks too: impl statements marked
+// #[automatically_derived] (we do not expand derives yet).
+function dropDerived(mixed $node, array $tokens): mixed {
+    if (!is_array($node)) return $node;
+    foreach ($node as $k => $v) {
+        if ($k === 'stmts' && is_array($v)) {
+            $v = array_values(array_filter($v, fn($s) => !(($s['k'] ?? null) === 'ItemStmt'
+                && hasAttr($s['item'], $tokens, 'automatically_derived'))));
+        }
+        $node[$k] = dropDerived($v, $tokens);
+    }
+    return $node;
+}
+
 function hasAttr(array $item, array $tokens, string $name): bool {
     foreach ($item['attrs'] ?? [] as $a) {
         for ($i = $a['from']; $i <= $a['to']; $i++) if ($tokens[$i]->value === $name) return true;
@@ -120,9 +142,22 @@ function hasAttr(array $item, array $tokens, string $name): bool {
     return false;
 }
 
+// The macros still invoked somewhere inside an item (each counted once).
+function macroNames(mixed $node): array {
+    if (!is_array($node)) return [];
+    $names = [];
+    if (in_array($node['k'] ?? null, ['MacroCall', 'MacroItem'], true)) $names[] = end($node['path']) . '!';
+    if (in_array($node['k'] ?? null, ['MacroRules', 'Macro2'], true)) $names[] = '(definition)';
+    foreach ($node as $k => $v) {
+        if ($k !== 'attrs' && is_array($v)) $names = [...$names, ...macroNames($v)];
+    }
+    return array_values(array_unique($names));
+}
+
 function containsMacro(mixed $node): bool {
     if (!is_array($node)) return false;
-    if (in_array($node['k'] ?? null, ['MacroCall', 'MacroItem'], true)) return true;
+    // format_args! is left as a macro by rustc too, so it can be compared.
+    if (in_array($node['k'] ?? null, ['MacroCall', 'MacroItem'], true) && end($node['path']) !== 'format_args') return true;
     foreach ($node as $k => $v) {
         if ($k !== 'attrs' && is_array($v) && containsMacro($v)) return true;
     }
@@ -141,7 +176,7 @@ function canon(mixed $node, array $tokens): mixed {
     }
     $out = [];
     foreach ($node as $k => $v) {
-        if (in_array($k, ['l', 'from', 'to', 'span', 'attrs', 'inner'], true)) continue;
+        if (in_array($k, ['l', 'from', 'to', 'span', 'attrs', 'inner', 'raw'], true)) continue;
         $out[$k] = canon($v, $tokens);
     }
     return $out;

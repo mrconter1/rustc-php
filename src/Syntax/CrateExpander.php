@@ -2,6 +2,7 @@
 
 require_once __DIR__ . '/SynParser.php';
 require_once __DIR__ . '/MacroRules.php';
+require_once __DIR__ . '/SynPrinter.php';
 
 // Loads a crate from its root file, following `mod name;` to files
 // (including #[path]), drops items whose #[cfg] is false for an x86_64 Linux
@@ -11,8 +12,9 @@ require_once __DIR__ . '/MacroRules.php';
 //
 // Scoping is simplified: a definition in the invocation's own file wins
 // (the latest one), otherwise any definition in the crate is used. Hygiene is
-// ignored. include!(".."), in item position, is done; the other built-in
-// macros (concat!, format_args!, ...) are recognised and counted, not expanded.
+// ignored. Built-ins done the way rustc 1.74 does them inside core: include!
+// (items), cfg!, concat!, stringify!, assert!, panic!, unreachable!() and the
+// normalized form rustc prints format_args! in. asm! and the rest are left.
 class CrateExpander {
     private const MAX_DEPTH = 64;
 
@@ -35,7 +37,8 @@ class CrateExpander {
         'target_has_atomic_equal_alignment' => ['8', '16', '32', '64', 'ptr'],
         'target_feature' => ['sse', 'sse2', 'fxsr'],
     ];
-    private const CFG_FLAGS = ['unix'];
+    // debug_assertions: rustc without -O, which is what the oracle compares with.
+    private const CFG_FLAGS = ['unix', 'debug_assertions'];
 
     public array $files = [];      // path => ['tokens' => Token[], 'ast' => File]
     public array $macros = [];     // name => [MacroRules, ...] (all definitions)
@@ -50,6 +53,7 @@ class CrateExpander {
     public array $splices = [];
     private int $next_ctx = 0;
     public array $ctx_file = []; // context id => the source file it comes from
+    public array $builtin_left = []; // "name! in position" => [argument text], built-ins left unexpanded
 
     public function load(string $root_file): void {
         $this->loadFile($root_file, true);
@@ -266,8 +270,12 @@ class CrateExpander {
             // relative to the including file's directory.
             $output = $this->includeTokens($input, $file);
             if ($output === null) { $this->fail('no_rule', $name, 'include! file not found'); return; }
+        } elseif ((in_array($name, self::BUILTINS, true) || isset($this->builtin_defs[$name]))
+                  && ($output = $this->builtinOutput($name, $input, $position, count($mac['path']))) !== null) {
+            // a built-in we implement: cfg!, assert!(c), panic!(), unreachable!()
         } elseif (in_array($name, self::BUILTINS, true) || isset($this->builtin_defs[$name])) {
             $this->stats['builtin']++;
+            $this->builtin_left[$name . "! in " . $position][] = SynPrinter::tokensToString(array_slice($input, 0, 12));
             return;
         } else {
             if (!isset($this->macros[$name])) { $this->fail('unknown', $name, 'unknown macro'); return; }
@@ -313,6 +321,242 @@ class CrateExpander {
         // invocations are expanded.
         if ($position === 'item') $this->collectMacros($tree['items'], $out_tokens, $file);
         $this->walk($tree, $out_tokens, $depth + 1, $out_ctx);
+    }
+
+    // Output tokens for the built-in macros implemented so far, written the
+    // way rustc 1.74 expands them inside core (`$crate` is `crate` there), or
+    // null to leave the invocation as it is.
+    private function builtinOutput(string $name, array $input, string $position, int $path_len = 1): ?array {
+        $t = fn(string $type, mixed $value) => new Token($type, $value, 0, 0);
+        $path = fn(string ...$segs) => array_merge(...array_map(
+            fn($s, $i) => $i === 0 ? [$t('IDENT', $s)] : [$t('DCOLON', '::'), $t('IDENT', $s)],
+            $segs, array_keys($segs)));
+        $panic = fn(string $message) => [...$path('crate', 'panicking', 'panic'), $t('LPAREN', '('),
+                                         $t('STR_LIT', $message), $t('RPAREN', ')')];
+
+        if ($name === 'cfg' && $input) {
+            $tokens = [...$input, $t('EOF', null)];
+            $pos = 0;
+            $value = $this->cfgPredicate($tokens, $pos);
+            return [$value ? $t('TRUE', 'true') : $t('FALSE', 'false')];
+        }
+        if (($position === 'expr' || $position === 'stmt') && !$input) {
+            if ($name === 'panic') return $panic('explicit panic');
+            if ($name === 'unreachable') return $panic('internal error: entered unreachable code');
+        }
+        // `{ crate::panicking::panic_fmt(format_args!(..)); }`, as panic_2021 does.
+        $panic_fmt = function (array $fmt_input) use ($t, $path): ?array {
+            $args = self::normalizeFormatArgs($fmt_input);
+            if ($args === null) return null;
+            return [$t('LBRACE', '{'), ...$path('crate', 'panicking', 'panic_fmt'), $t('LPAREN', '('),
+                    $t('MACRO', 'format_args'), $t('LPAREN', '('), ...$args, $t('RPAREN', ')'),
+                    $t('RPAREN', ')'), $t('SEMICOLON', ';'), $t('RBRACE', '}')];
+        };
+        if ($name === 'panic' && ($position === 'expr' || $position === 'stmt') && $input) {
+            // panic!("{}", x) has its own rule in panic_2021: panic_display(&x).
+            if ($input[0]->type === 'STR_LIT' && $input[0]->value === '{}' && ($input[1] ?? null)?->type === 'COMMA') {
+                $arg = array_slice($input, 2);
+                if ($arg && end($arg)->type === 'COMMA') array_pop($arg);
+                return [$t('LBRACE', '{'), ...$path('crate', 'panicking', 'panic_display'), $t('LPAREN', '('),
+                        $t('AMP', '&'), ...$arg, $t('RPAREN', ')'), $t('SEMICOLON', ';'), $t('RBRACE', '}')];
+            }
+            return $panic_fmt($input);
+        }
+        if (($name === 'concat' || $name === 'stringify') && $position === 'expr') {
+            try {
+                $value = $name === 'concat' ? self::evalConcat($input) : SynPrinter::tokensToString($input);
+            } catch (RuntimeException) {
+                return null;
+            }
+            return $value === null ? null : [$t('STR_LIT', $value)];
+        }
+        if ($name === 'format_args' && $position === 'expr') {
+            // rustc keeps format_args! as a macro but prints it normalized
+            // and without a path. Once normalized, leave it alone.
+            $args = self::normalizeFormatArgs($input);
+            if ($args === null) {
+                // Not normalized here, but rustc still prints it without a path.
+                return $path_len > 1 ? [$t('MACRO', 'format_args'), $t('LPAREN', '('), ...$input, $t('RPAREN', ')')] : null;
+            }
+            $same = count($args) === count($input) && !array_filter(array_keys($args),
+                fn($k) => $args[$k]->type !== $input[$k]->type || $args[$k]->value !== $input[$k]->value);
+            if ($same && $path_len <= 1) return null;
+            return [$t('MACRO', 'format_args'), $t('LPAREN', '('), ...$args, $t('RPAREN', ')')];
+        }
+        if ($name === 'assert' && ($position === 'expr' || $position === 'stmt') && $input) {
+            $parser = new SynParser([...$input, $t('EOF', null)]);
+            try {
+                $cond = $parser->fragment('expr');
+                $end = $parser->pos();
+            } catch (RuntimeException) {
+                return null;
+            }
+            $cond_tokens = [$t('IF', 'if'), $t('BANG', '!'), $t('LPAREN', '('), ...array_slice($input, 0, $end), $t('RPAREN', ')')];
+            $rest = array_slice($input, $end);
+            if ($rest && $rest[0]->type === 'COMMA') array_shift($rest);
+            if ($rest) {
+                // assert!(cond, fmt, args..): panic!(fmt, args..) when it fails.
+                $body = $panic_fmt($rest);
+                return $body === null ? null : [...$cond_tokens, $t('LBRACE', '{'), ...$body, $t('RBRACE', '}')];
+            }
+            try {
+                // rustc escapes the printed condition into the literal (escape_default).
+                $message = 'assertion failed: ' . strtr((new SynPrinter($input))->expr($cond),
+                    ['\\' => '\\\\', "'" => "\\'", '"' => '\\"', "\n" => '\\n', "\t" => '\\t', "\r" => '\\r']);
+            } catch (RuntimeException) {
+                return null;
+            }
+            return [...$cond_tokens, $t('LBRACE', '{'), ...$panic($message), $t('RBRACE', '}')];
+        }
+        return null;
+    }
+
+    // The arguments of format_args!(..) the way rustc prints them back:
+    // arguments captured in the template (`{min:?}`) become explicit ones
+    // appended to the call and are referred to by position (`{0:?}`); named
+    // arguments (`x = e`) likewise. Returns null for what it cannot handle.
+    // Splits tokens at top-level commas (a trailing comma adds no part).
+    private static function splitArgs(array $toks): array {
+        $parts = [];
+        $cur = [];
+        $depth = 0;
+        foreach ($toks as $tok) {
+            if (in_array($tok->type, ['LPAREN', 'LBRACKET', 'LBRACE'], true)) $depth++;
+            if (in_array($tok->type, ['RPAREN', 'RBRACKET', 'RBRACE'], true)) $depth--;
+            if ($tok->type === 'COMMA' && $depth === 0) { $parts[] = $cur; $cur = []; continue; }
+            $cur[] = $tok;
+        }
+        if ($cur) $parts[] = $cur;
+        return $parts;
+    }
+
+    // concat!(..) of literals (and nested concat!/stringify!) -> the string,
+    // or null.
+    private static function evalConcat(array $args): ?string {
+        $out = '';
+        foreach (self::splitArgs($args) as $part) {
+            // an expr fragment may arrive in invisible parentheses
+            while (count($part) >= 2 && $part[0]->invisible && end($part)->invisible) $part = array_slice($part, 1, -1);
+            $first = $part[0] ?? null;
+            if ($first === null) return null;
+            if ($first->type === 'MACRO' && in_array($first->value, ['concat', 'stringify'], true)
+                && ($part[1] ?? null)?->type === 'LPAREN' && end($part)->type === 'RPAREN') {
+                $inner = array_slice($part, 2, -1);
+                $s = $first->value === 'concat' ? self::evalConcat($inner) : SynPrinter::tokensToString($inner);
+                if ($s === null) return null;
+                $out .= $s;
+                continue;
+            }
+            $neg = '';
+            if ($first->type === 'MINUS' && count($part) === 2) { $neg = '-'; $part = [$part[1]]; $first = $part[0]; }
+            if (count($part) !== 1) return null;
+            $out .= match ($first->type) {
+                'STR_LIT', 'CHAR_LIT' => $neg === '' ? (string)$first->value : null,
+                'INT_LIT' => $neg . ($first->suffix !== null ? substr((string)$first->raw, 0, -strlen($first->suffix)) : (string)($first->raw ?? $first->value)),
+                'FLOAT_LIT' => $neg . (string)($first->raw ?? $first->value),
+                'TRUE' => 'true',
+                'FALSE' => 'false',
+                default => null,
+            } ?? throw new RuntimeException('concat!: unsupported argument');
+        }
+        return $out;
+    }
+
+    private static function normalizeFormatArgs(array $input): ?array {
+        // A template substituted from an expr fragment sits in invisible
+        // parentheses, which rustc does not see.
+        $parts = self::splitArgs($input);
+        $first = $parts[0] ?? [];
+        if (count($first) >= 2 && $first[0]->invisible && end($first)->invisible) {
+            $input = [...array_slice($first, 1, -1), ...array_slice($input, count($first))];
+        }
+        // format_args!(concat!(..), ..): rustc expands the template eagerly.
+        if ($input && $input[0]->type === 'MACRO' && $input[0]->value === 'concat') {
+            $parts = self::splitArgs($input);
+            $tmpl = $parts[0];
+            if (($tmpl[1] ?? null)?->type !== 'LPAREN' || end($tmpl)->type !== 'RPAREN') return null;
+            try {
+                $value = self::evalConcat(array_slice($tmpl, 2, -1));
+            } catch (RuntimeException) {
+                return null;
+            }
+            if ($value === null) return null;
+            $rest = array_slice($input, count($tmpl));
+            $input = [new Token('STR_LIT', $value, 0, 0), ...$rest];
+        }
+        if (!$input || $input[0]->type !== 'STR_LIT') return null;
+        // Split the arguments at top-level commas.
+        $args = [];
+        $cur = [];
+        $depth = 0;
+        foreach (array_slice($input, 1) as $tok) {
+            if (in_array($tok->type, ['LPAREN', 'LBRACKET', 'LBRACE'], true)) $depth++;
+            if (in_array($tok->type, ['RPAREN', 'RBRACKET', 'RBRACE'], true)) $depth--;
+            if ($tok->type === 'COMMA' && $depth === 0) {
+                if ($cur) $args[] = $cur;
+                $cur = [];
+                continue;
+            }
+            $cur[] = $tok;
+        }
+        if ($cur) $args[] = $cur;
+
+        $positional = [];
+        $named = [];
+        foreach ($args as $a) {
+            if (count($a) >= 3 && $a[0]->type === 'IDENT' && $a[1]->type === 'EQ') $named[$a[0]->value] = array_slice($a, 2);
+            else $positional[] = $a;
+        }
+        // Named arguments keep their written place after the positional ones;
+        // captured names are appended in the order first used.
+        $final = $positional;
+        $index_of = [];
+        foreach ($named as $nm => $value) {
+            $index_of[$nm] = count($final);
+            $final[] = $value;
+        }
+        $resolve = function (string $name) use (&$final, &$index_of): int {
+            if (!isset($index_of[$name])) {
+                $index_of[$name] = count($final);
+                $final[] = [new Token('IDENT', $name, 0, 0)];
+            }
+            return $index_of[$name];
+        };
+        $next_implicit = 0;
+        $template = $input[0]->value;
+        $out = '';
+        $n = strlen($template);
+        for ($i = 0; $i < $n; $i++) {
+            $c = $template[$i];
+            if (($c === '{' || $c === '}') && ($template[$i + 1] ?? '') === $c) { $out .= $c . $c; $i++; continue; }
+            if ($c !== '{') { $out .= $c; continue; }
+            $close = strpos($template, '}', $i);
+            if ($close === false) return null;
+            $inner = substr($template, $i + 1, $close - $i - 1);
+            $colon = strpos($inner, ':');
+            $arg = $colon === false ? $inner : substr($inner, 0, $colon);
+            $spec = $colon === false ? '' : substr($inner, $colon);
+            if ($arg === '') {
+                // `{}` / `{:?}` take the next positional argument; rustc
+                // prints its index.
+                $arg = (string)$next_implicit++;
+            } elseif (!ctype_digit($arg)) {
+                if (!preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $arg)) return null;
+                $arg = (string)$resolve($arg);
+            }
+            // Width/precision taken from arguments: `width$` becomes `1$`.
+            if (str_contains($spec, '.*')) return null;
+            $spec = preg_replace_callback('/([A-Za-z_][A-Za-z0-9_]*)\$/', fn($m) => $resolve($m[1]) . '$', $spec);
+            $out .= '{' . $arg . $spec . '}';
+            $i = $close;
+        }
+
+        $tokens = [new Token('STR_LIT', $out, 0, 0)];
+        foreach ($final as $a) {
+            $tokens[] = new Token('COMMA', ',', 0, 0);
+            array_push($tokens, ...$a);
+        }
+        return $tokens;
     }
 
     // include!("path") -> the tokens of that file (without EOF), or null.

@@ -64,6 +64,8 @@ class Lexer {
         '#' => Token::HASH, '$' => Token::DOLLAR, '?' => Token::QUESTION, '@' => Token::AT, '~' => Token::TILDE,
     ];
 
+    private const RAW_KEPT = [Token::INT_LIT, Token::FLOAT_LIT, Token::STR_LIT, Token::BYTE_STR_LIT, Token::CHAR_LIT];
+
     private const INT_SUFFIXES = ['u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'i8', 'i16', 'i32', 'i64', 'i128', 'isize'];
 
     public function __construct(string $source) {
@@ -80,7 +82,13 @@ class Lexer {
         while (true) {
             $this->skipWhitespaceAndComments();
             if ($this->pos >= $this->len) break;
+            $start = $this->pos;
             $this->last = $this->nextToken();
+            // Literals keep their text as written (0xFF, 1_000, "a\n"), which
+            // printing them the way rustc does needs.
+            if (in_array($this->last->type, self::RAW_KEPT, true)) {
+                $this->last->raw = substr($this->source, $start, $this->pos - $start);
+            }
             $tokens[] = $this->last;
         }
         $tokens[] = new Token(Token::EOF, null, $this->line, $this->column);

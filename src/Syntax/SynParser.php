@@ -1509,6 +1509,7 @@ class SynParser {
             case 'TRUE': case 'FALSE':
                 return $this->literal();
             case 'LPAREN':
+                $invisible = $t->invisible; // grouping made by macro substitution
                 $this->p++;
                 $this->innerAttributes();
                 $elems = [];
@@ -1518,7 +1519,7 @@ class SynParser {
                     $comma = $this->eat('COMMA');
                     if (!$comma) { $this->expect('RPAREN'); break; }
                 }
-                if (count($elems) === 1 && !$comma) return ['k' => 'Paren', 'expr' => $elems[0], 'l' => $l];
+                if (count($elems) === 1 && !$comma) return ['k' => 'Paren', 'expr' => $elems[0], 'invisible' => $invisible, 'l' => $l];
                 return ['k' => 'Tuple', 'elems' => $elems, 'l' => $l];
             case 'LBRACKET':
                 $this->p++;
@@ -1585,7 +1586,7 @@ class SynParser {
             throw $this->error('Expected a literal');
         }
         $this->p++;
-        return ['k' => 'Lit', 'type' => $t->type, 'value' => $t->value, 'suffix' => $t->suffix, 'l' => $t->line];
+        return ['k' => 'Lit', 'type' => $t->type, 'value' => $t->value, 'suffix' => $t->suffix, 'raw' => $t->raw, 'l' => $t->line];
     }
 
     private function pathOrStruct(bool $struct_ok): array {

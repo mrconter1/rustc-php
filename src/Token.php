@@ -101,6 +101,8 @@ class Token {
     public int    $line;
     public int    $column;
     public ?string $suffix = null; // literal suffix: 10u8 -> 'u8', 1.5f32 -> 'f32'
+    public ?string $raw = null;    // literals: the text as written in the source
+    public bool $invisible = false; // a `(` or `)` standing in for rustc's invisible macro grouping
 
     public function __construct(string $type, mixed $value, int $line, int $column = 1) {
         $this->type   = $type;

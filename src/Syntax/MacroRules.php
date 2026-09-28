@@ -249,9 +249,13 @@ class MacroRules {
                     }
                     if (!isset($b['tokens'])) throw new RuntimeException("{$this->name}!: \${$e[1]} is still repeating here");
                     if ($b['frag'] === 'expr' && count($b['tokens']) > 1) {
-                        $out[] = new Token('LPAREN', '(', 0, 0);
+                        $open = new Token('LPAREN', '(', 0, 0);
+                        $open->invisible = true;
+                        $out[] = $open;
                         array_push($out, ...$b['tokens']);
-                        $out[] = new Token('RPAREN', ')', 0, 0);
+                        $close = new Token('RPAREN', ')', 0, 0);
+                        $close->invisible = true;
+                        $out[] = $close;
                     } else {
                         array_push($out, ...$b['tokens']);
                     }
