@@ -444,15 +444,28 @@
             "unicode/unicode_data.rs",
             "unit.rs"
         ],
-        "parse": [
+        "lower": [
+            "alloc/global.rs",
+            "async_iter/mod.rs",
+            "bool.rs",
+            "internal_macros.rs",
+            "iter/mod.rs",
+            "iter/sources.rs",
+            "iter/traits/mod.rs",
+            "iter/traits/unchecked_iterator.rs",
+            "net/mod.rs",
+            "num/int_macros.rs",
+            "num/shells/int_macros.rs",
+            "num/uint_macros.rs",
             "ops/drop.rs",
+            "ops/mod.rs",
+            "prelude/v1.rs",
             "primitive.rs",
-            "sync/mod.rs"
-        ],
-        "roundtrip": [
-            "ops/drop.rs",
-            "primitive.rs",
-            "sync/mod.rs"
+            "slice/iter/macros.rs",
+            "str/converts.rs",
+            "sync/mod.rs",
+            "task/mod.rs",
+            "task/ready.rs"
         ]
     }
 }

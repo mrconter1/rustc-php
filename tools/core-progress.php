@@ -7,7 +7,7 @@
 //
 // Fetch the corpus first with `bash tools/fetch-core.sh`.
 //
-// Each file is run through the stages in order (lex, parse, roundtrip) and
+// Each file is run through the stages in order (lex, syntax, lower) and
 // stops at the first failure. The baseline in tests/core-baseline.json lists the files
 // that passed each stage; a file that passed before and fails now is a
 // regression and makes this exit 1.
@@ -17,11 +17,12 @@
 // per process so the crash is pinned to the file that caused it.
 
 const VERSION       = '1.74.0';
-// roundtrip: print the parsed AST back to Rust and parse it again; the two
-// ASTs must match (see src/AstPrinter.php).
-// syntax: the full-grammar parser (src/Syntax/SynParser.php). parse: the older
-// parser that feeds the back end and only covers what can be compiled.
-const STAGES        = ['lex', 'syntax', 'parse', 'roundtrip'];
+// syntax: the full-grammar parser (src/Syntax/SynParser.php). lower: lowering
+// to the AST the back end compiles (src/Syntax/Lowering.php), per file and
+// before macro expansion; its failures list what the back end still lacks.
+// (Until 2026-09-28 the stages after syntax were `parse` and `roundtrip`, for
+// the older subset parser, which is now only a reference.)
+const STAGES        = ['lex', 'syntax', 'lower'];
 const FILE_TIME_SEC = 30;
 
 $root     = dirname(__DIR__);
@@ -42,6 +43,7 @@ require_once "$root/src/CodeGen/CodeGen.php";
 require_once "$root/src/Elf.php";
 require_once "$root/src/AstPrinter.php";
 require_once "$root/src/Syntax/SynParser.php";
+require_once "$root/src/Syntax/Lowering.php";
 
 set_error_handler(function (int $level, string $message, string $file, int $line): bool {
     if (!(error_reporting() & $level)) return false;
@@ -241,26 +243,17 @@ function checkFile(string $core_src, string $rel): array {
         $result['ms']['lex'] = (hrtime(true) - $t) / 1e6;
         $result['passed'][] = 'lex';
 
-        $stage = 'syntax';
-        $t     = hrtime(true);
-        (new SynParser($tokens))->parseFile();
+        $stage  = 'syntax';
+        $t      = hrtime(true);
+        $syntax = (new SynParser($tokens))->parseFile();
         $result['ms']['syntax'] = (hrtime(true) - $t) / 1e6;
         $result['passed'][] = 'syntax';
 
-        $stage = 'parse';
+        $stage = 'lower';
         $t     = hrtime(true);
-        $ast   = (new Parser($tokens))->parse();
-        $result['ms']['parse'] = (hrtime(true) - $t) / 1e6;
-        $result['passed'][] = 'parse';
-
-        $stage   = 'roundtrip';
-        $t       = hrtime(true);
-        $printed = (new AstPrinter())->print($ast);
-        $again   = (new Parser((new Lexer($printed))->tokenize()))->parse();
-        $diff    = AstCompare::diff($ast, $again);
-        if ($diff !== null) throw new RuntimeException("AST differs at $diff");
-        $result['ms']['roundtrip'] = (hrtime(true) - $t) / 1e6;
-        $result['passed'][] = 'roundtrip';
+        (new Lowering())->lower($syntax, $tokens);
+        $result['ms']['lower'] = (hrtime(true) - $t) / 1e6;
+        $result['passed'][] = 'lower';
     } catch (Throwable $e) {
         $result['failed_stage'] = $stage;
         $result['error'] = firstLine($e->getMessage());

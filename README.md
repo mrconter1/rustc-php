@@ -178,7 +178,7 @@ php tools/core-progress.php -v        # list every failing file with its error
 
 On Windows, `wsl bash tests/run-wsl.sh --core [--update|-v]` runs it from the WSL mirror, where the timings are not dominated by `/mnt/c`, and copies the baseline back.
 
-The stages are `lex`, `syntax` (the full-grammar parser in `src/Syntax/SynParser.php`), `parse` (the older parser in `src/Parser.php`, which feeds the back end and only covers what can be compiled) and `roundtrip` (print that AST back and parse it again). The report groups failures by error, most common first, so the top line is the change that unblocks the most files. It also measures each stage's speed in lines per second and extrapolates to all of `core`, both on the `core` files that pass and on the test suite programs, including the full compile pipeline.
+The stages are `lex`, `syntax` (the full-grammar parser in `src/Syntax/SynParser.php`) and `lower` (lowering to the AST the back end compiles, per file and before macro expansion; its failures are the back end's work list towards `core`). The report groups failures by error, most common first, so the top line is the change that unblocks the most files. It also measures each stage's speed in lines per second and extrapolates to all of `core`, both on the `core` files that pass and on the test suite programs, including the full compile pipeline.
 
 ### Front end
 

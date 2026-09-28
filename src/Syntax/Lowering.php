@@ -82,9 +82,8 @@ class Lowering {
                     $b['mods'][] = new ModDeclNode($item['name'], $l);
                     break;
                 case 'Use':
-                    $tree = $item['tree'];
-                    if ($tree['k'] !== 'UsePath' || $tree['alias'] !== null) throw self::unsupported('This use form', $l);
-                    $b['uses'][] = new UseNode($tree['path'], $l);
+                    // `use a::{b, c::d};` becomes one import per path.
+                    foreach ($this->usePaths($item['tree'], [], $l) as $path) $b['uses'][] = new UseNode($path, $l);
                     break;
                 case 'MacroRules':
                 case 'Macro2':
@@ -97,6 +96,21 @@ class Lowering {
         }
         return new ProgramNode($b['functions'], $b['structs'], $b['impls'], $b['enums'], $b['mods'], $b['uses'],
                                $b['traits'], $b['consts'], $b['statics']);
+    }
+
+    private function usePaths(array $tree, array $prefix, int $l): array {
+        if ($tree['k'] === 'UsePath') {
+            if ($tree['alias'] !== null) throw self::unsupported('`use .. as ..`', $l);
+            $path = [...$prefix, ...$tree['path']];
+            if (end($path) === 'self') array_pop($path); // `use a::{self}` imports `a`
+            return [$path];
+        }
+        if ($tree['k'] === 'UseGroup') {
+            $out = [];
+            foreach ($tree['trees'] as $t) array_push($out, ...$this->usePaths($t, [...$prefix, ...$tree['path']], $l));
+            return $out;
+        }
+        throw self::unsupported('A glob import (`use a::*`)', $l);
     }
 
     // ---- items -----------------------------------------------------------------
@@ -581,23 +595,48 @@ class Lowering {
         $arms = [];
         foreach ($m['arms'] as $arm) {
             if ($arm['guard'] !== null) throw self::unsupported('A match guard', $l);
-            $pat = $arm['pat'];
-            $al = $pat['l'] ?? $l;
-            $body = match (true) {
-                $arm['body']['k'] === 'Block' => $this->block($arm['body']),
-                $arm['body']['k'] === 'MacroExpr' => [$this->macroStmt($arm['body']['mac'], $al)],
-                default => [new ReturnNode($v = $this->expr($arm['body']), $v->line, true)],
-            };
-            if ($pat['k'] === 'WildPat') {
-                $arms[] = new MatchArmNode(true, null, null, null, $body, $al);
-            } elseif ($pat['k'] === 'LitPat' && $pat['lit']['k'] === 'Lit' && $pat['lit']['type'] === 'INT_LIT') {
-                $arms[] = new MatchArmNode(false, null, null, null, $body, $al, $pat['lit']['value']);
-            } else {
-                [$enum, $variant, $binding, $literal] = $this->letPattern($pat, $al);
-                if ($literal !== null) throw self::unsupported('A literal inside a match pattern', $al);
-                $arms[] = new MatchArmNode(false, $enum, $variant, $binding, $body, $al);
+            // `A | B => body` becomes one arm per alternative, each with its
+            // own copy of the body (the back end keys slots by node).
+            $alternatives = $arm['pat']['k'] === 'OrPat' ? $arm['pat']['alts'] : [$arm['pat']];
+            foreach ($alternatives as $pat) {
+                if (count($alternatives) > 1 && $this->patternBinds($pat)) {
+                    throw self::unsupported('An or-pattern that binds names', $pat['l'] ?? $l);
+                }
+                $arms[] = $this->matchArm($pat, $arm['body'], $pat['l'] ?? $l);
             }
         }
         return new MatchNode($this->expr($m['scrutinee']), $arms, $l);
+    }
+
+    private function matchArm(array $pat, array $body_expr, int $al): MatchArmNode {
+        $body = match (true) {
+            $body_expr['k'] === 'Block' => $this->block($body_expr),
+            $body_expr['k'] === 'MacroExpr' => [$this->macroStmt($body_expr['mac'], $al)],
+            default => [new ReturnNode($v = $this->expr($body_expr), $v->line, true)],
+        };
+        if ($pat['k'] === 'WildPat') {
+            return new MatchArmNode(true, null, null, null, $body, $al);
+        }
+        if ($pat['k'] === 'LitPat' && $pat['lit']['k'] === 'Lit' && $pat['lit']['type'] === 'INT_LIT') {
+            return new MatchArmNode(false, null, null, null, $body, $al, $pat['lit']['value']);
+        }
+        [$enum, $variant, $binding, $literal] = $this->letPattern($pat, $al);
+        if ($literal !== null) throw self::unsupported('A literal inside a match pattern', $al);
+        return new MatchArmNode(false, $enum, $variant, $binding, $body, $al);
+    }
+
+    // Whether a pattern introduces a binding (`_` does not).
+    private function patternBinds(array $pat): bool {
+        if ($pat['k'] === 'IdentPat') {
+            // a bare `None` / unit variant name is not a binding here
+            return $pat['sub'] !== null || $pat['mut'] || $pat['ref'] || !ctype_upper($pat['name'][0]);
+        }
+        foreach ($pat as $v) {
+            if (is_array($v) && isset($v['k']) && $this->patternBinds($v)) return true;
+            if (is_array($v) && !isset($v['k'])) {
+                foreach ($v as $x) if (is_array($x) && isset($x['k']) && $this->patternBinds($x)) return true;
+            }
+        }
+        return false;
     }
 }
