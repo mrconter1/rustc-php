@@ -127,6 +127,12 @@ trait CodeGenExpr {
         }
 
         if ($expr instanceof TupleIndexNode) {
+            // `.0` on a tuple struct is its field named "0".
+            $struct = preg_replace('/^&(mut )?/', '', $this->exprType($expr->object));
+            if (isset($this->struct_defs[$struct])) {
+                $this->generateExpr(new FieldAccessNode($expr->object, (string)$expr->index, $expr->line));
+                return;
+            }
             $this->generateExpr($expr->object);
             if ($expr->index === 1) {
                 $this->asm->mov(X86::RAX, X86::RDX);

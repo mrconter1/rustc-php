@@ -82,6 +82,11 @@ trait CodeGenTypes {
         }
         if ($expr instanceof TupleIndexNode) {
             $obj_type = $this->exprType($expr->object);
+            // `.0` on a tuple struct is its field named "0".
+            $struct = preg_replace('/^&(mut )?/', '', $obj_type);
+            if (isset($this->struct_defs[$struct])) {
+                return $this->exprType(new FieldAccessNode($expr->object, (string)$expr->index, $expr->line));
+            }
             $elements = $this->tupleElementTypes($obj_type);
             if ($elements !== null && isset($elements[$expr->index])) return $elements[$expr->index];
             return 'i32';

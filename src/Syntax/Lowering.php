@@ -17,6 +17,7 @@ class Lowering {
     private bool $unsafe = false;
     private ?string $return_type = null; // of the function being lowered, for `?`
     private array $tokens = [];
+    private array $tuple_structs = []; // name => field count, for `S(a, b)`
 
     public function __construct(array $extra_struct_names = [], array $extra_enum_names = []) {
         $this->struct_names = $extra_struct_names;
@@ -31,6 +32,7 @@ class Lowering {
         $this->tokens = $tokens;
         foreach ($file['items'] as $item) {
             if ($item['k'] === 'Struct') $this->struct_names[] = $item['name'];
+            if ($item['k'] === 'Struct' && !empty($item['tuple'])) $this->tuple_structs[$item['name']] = count($item['tuple']);
             if ($item['k'] === 'Enum') $this->enum_names[] = $item['name'];
         }
         $b = ['functions' => [], 'structs' => [], 'impls' => [], 'enums' => [], 'mods' => [], 'uses' => [],
@@ -44,8 +46,16 @@ class Lowering {
                     $b['functions'][] = $this->fn($item, $is_pub);
                     break;
                 case 'Struct':
-                    if (!isset($item['fields'])) throw self::unsupported('A tuple or unit struct', $l);
-                    $fields = array_map(fn($f) => ['name' => $f['name'], 'type' => $this->type($f['type']), 'pub' => $f['vis'] !== null], $item['fields']);
+                    if (isset($item['tuple'])) {
+                        // struct S(A, B) is a struct with fields named "0" and "1".
+                        if (!$item['tuple']) throw self::unsupported('An empty tuple struct', $l);
+                        $fields = [];
+                        foreach ($item['tuple'] as $i => $f) $fields[] = ['name' => (string)$i, 'type' => $this->type($f['type']), 'pub' => $f['vis'] !== null];
+                    } elseif (!isset($item['fields'])) {
+                        throw self::unsupported('A unit struct', $l);
+                    } else {
+                        $fields = array_map(fn($f) => ['name' => $f['name'], 'type' => $this->type($f['type']), 'pub' => $f['vis'] !== null], $item['fields']);
+                    }
                     $sd = new StructDefNode($item['name'], $fields, $l, $this->typeParamNames($item['generics']), $is_pub);
                     $sd->derives = $this->derives($item['attrs']);
                     $b['structs'][] = $sd;
@@ -343,6 +353,7 @@ class Lowering {
         if ($target instanceof IdentNode) return new AssignNode($target->name, $value, $l);
         if ($target instanceof DerefNode) return new DerefAssignNode($target->operand, $value, $l, $target->in_unsafe);
         if ($target instanceof FieldAccessNode) return new FieldAssignNode($target->object, $target->field_name, $value, $l);
+        if ($target instanceof TupleIndexNode) return new FieldAssignNode($target->object, (string)$target->index, $value, $l);
         if ($target instanceof IndexNode) return new IndexAssignNode($target->object, $target->index, $value, $l);
         throw self::unsupported('This assignment target', $l);
     }
@@ -511,6 +522,15 @@ class Lowering {
             $prelude = ['Some' => 'Option', 'None' => 'Option', 'Ok' => 'Result', 'Err' => 'Result'];
             if (isset($prelude[$name]) && ($name === 'None') !== $called) {
                 return new EnumVariantNode($prelude[$name], $name, $called ? $lowered() : [], $l);
+            }
+            if ($called && isset($this->tuple_structs[$name])) {
+                // S(a, b) builds the struct with fields "0" and "1".
+                if (count($args) !== $this->tuple_structs[$name]) {
+                    throw new RuntimeException("$name takes {$this->tuple_structs[$name]} fields, got " . count($args) . " at line $l, column 1");
+                }
+                $fields = [];
+                foreach ($lowered() as $i => $value) $fields[] = ['name' => (string)$i, 'value' => $value];
+                return new StructLitNode($name, $fields, $l);
             }
             if ($called) return new CallNode($name, $lowered(), $l);
             return new IdentNode($name, $l);
