@@ -785,9 +785,9 @@ final class Lower {
 
     private function finishBody(): void {
         $deep = fn(Ty $t) => $this->normalizeDeep($this->inf->deep($t, true), $this->inf);
-        foreach ($this->body->locals as $l) {
+        foreach ($this->body->locals as $li => $l) {
             $l->ty = $deep($l->ty);
-            if ($l->ty->hasInfer()) throw new RustError("type annotations needed" . ($l->name ? " for `{$l->name}`" : '') . " in `{$this->fn->name}`");
+            if ($l->ty->hasInfer()) throw new RustError("type annotations needed" . ($l->name ? " for `{$l->name}`" : '') . " in `{$this->fn->name}` (_$li: `{$l->ty}`)");
         }
         foreach ($this->body->blocks as $b) {
             foreach ($b->stmts as $k => $s) $b->stmts[$k] = $this->settleMoves($this->mapTys($s, $deep));
@@ -3232,8 +3232,24 @@ final class Lower {
         }
     }
 
+    // An Fn-family bound written as a trait (`F: FnMut<(A,), Output = R>` or
+    // via where clauses of the current function): [params, ret].
+    private function fnBoundFromBounds(TyParam $p): ?array {
+        foreach ([...$this->boundsOf($p), ...$this->fnWhereBounds($p)] as $b) {
+            if (!in_array($b[0]->syn['lang'] ?? null, ['fn', 'fn_mut', 'fn_once'], true)) continue;
+            $args = $this->inf->shallow($b[1][0] ?? Ty::unit());
+            if (!$args instanceof TyTuple) continue;
+            return [$args->elems, $b[2]['Output'] ?? $this->inf->fresh()];
+        }
+        return null;
+    }
+
     // [param types, return type] of something callable, or null.
     private function callableSig(Ty $t): ?array {
+        $t = $this->inf->shallow($t);
+        if ($t instanceof TyRef) return $this->callableSig($t->inner);
+        if ($t instanceof TyParam) return $this->fnBound($t) ?? $this->fnBoundFromBounds($t);
+        if ($t instanceof TyOpaque) return $this->opaqueBounds($t)['fn'] ?? null;
         if ($t instanceof TyFnPtr) return [$t->params, $t->ret];
         if ($t instanceof TyClosure && isset($this->closureSigs[$t->def->id])) {
             $cs = $this->closureSigs[$t->def->id];
