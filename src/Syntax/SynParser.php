@@ -39,6 +39,111 @@ class SynParser {
         return (new self((new Lexer($source))->tokenize()))->parseFile();
     }
 
+    public function pos(): int {
+        return $this->p;
+    }
+
+    public function atEnd(): bool {
+        return $this->at('EOF');
+    }
+
+    // Parses one macro fragment of the given kind (`expr`, `ty`, `pat`, ...)
+    // at the current position, as macro_rules! matching does.
+    public function fragment(string $kind): mixed {
+        switch ($kind) {
+            case 'expr':      return $this->expr();
+            case 'ty':        return $this->type();
+            case 'pat':       return $this->pattern();
+            case 'pat_param': return $this->patternNoTopAlt();
+            case 'path':      return $this->typePath();
+            case 'block':     return $this->block();
+            case 'item':      return $this->item();
+            case 'vis':       return $this->visibility();
+            case 'lifetime':  return $this->expect('LIFETIME')->value;
+            case 'literal':
+                if ($this->eat('MINUS')) return ['k' => 'Unary', 'op' => '-', 'expr' => $this->literal()];
+                return $this->literal();
+            case 'ident':
+                // Any identifier or keyword except `_`.
+                $t = $this->tok();
+                if ($t->type === 'EOF' || !is_string($t->value) || !preg_match('/^[A-Za-z_][A-Za-z0-9_]*$/', $t->value)
+                    || $t->value === '_' || in_array($t->type, ['INT_LIT', 'FLOAT_LIT', 'STR_LIT', 'CHAR_LIT', 'LIFETIME', 'MACRO'], true)) {
+                    throw $this->error('Expected an identifier');
+                }
+                $this->p++;
+                return $t->value;
+            case 'meta':
+                // attribute content: path, then `(tt)`, `[tt]`, `{tt}` or `= expr`
+                $path = $this->simplePath();
+                if ($this->at('LPAREN') || $this->at('LBRACKET') || $this->at('LBRACE')) $this->tokenTree();
+                elseif ($this->eat('EQ')) $this->expr();
+                return ['k' => 'Meta', 'path' => $path];
+            case 'stmt':
+                // A statement without its trailing semicolon.
+                if ($this->eat('LET')) {
+                    $pat = $this->pattern();
+                    $type = $this->eat('COLON') ? $this->type() : null;
+                    $init = $this->eat('EQ') ? $this->expr() : null;
+                    return ['k' => 'Let', 'pat' => $pat, 'type' => $type, 'init' => $init];
+                }
+                if ($this->atItemStart()) return $this->item();
+                return $this->expr();
+            case 'tt':
+                if ($this->at('LPAREN') || $this->at('LBRACKET') || $this->at('LBRACE')) return $this->tokenTree();
+                if ($this->at('EOF') || in_array($this->tok()->type, ['RPAREN', 'RBRACKET', 'RBRACE'], true)) {
+                    throw $this->error('Expected a token tree');
+                }
+                $this->p++;
+                return null;
+        }
+        throw new RuntimeException("Unknown macro fragment kind '$kind'");
+    }
+
+    // Macro expansion output in item position.
+    public function parseItems(): array {
+        $items = [];
+        while (!$this->at('EOF')) $items[] = $this->item();
+        return $items;
+    }
+
+    // Macro expansion output in statement position: statements, the last of
+    // which may be a trailing expression.
+    public function parseStatements(): array {
+        $stmts = [];
+        while (!$this->at('EOF')) {
+            if ($this->eat('SEMICOLON')) continue;
+            if (!$this->at('LET') && !$this->atItemStart() && !$this->at('MACRO')) {
+                $expr = $this->exprStatementExpr();
+                if ($this->eat('SEMICOLON') || $this->blockLike($expr)) {
+                    $stmts[] = ['k' => 'ExprStmt', 'expr' => $expr];
+                    continue;
+                }
+                if ($this->at('EOF')) { $stmts[] = ['k' => 'ExprStmt', 'expr' => $expr, 'semi' => false]; break; }
+                throw $this->error('Expected SEMICOLON');
+            }
+            $stmts[] = $this->statement();
+        }
+        return $stmts;
+    }
+
+    public function parseExprToEnd(): array {
+        $e = $this->expr();
+        if (!$this->at('EOF')) throw $this->error('Expected end of macro output');
+        return $e;
+    }
+
+    public function parseTypeToEnd(): array {
+        $t = $this->type();
+        if (!$this->at('EOF')) throw $this->error('Expected end of macro output');
+        return $t;
+    }
+
+    public function parsePatternToEnd(): array {
+        $p = $this->pattern();
+        if (!$this->at('EOF')) throw $this->error('Expected end of macro output');
+        return $p;
+    }
+
     public function parseFile(): array {
         $attrs = $this->innerAttributes();
         $items = [];
@@ -323,6 +428,7 @@ class SynParser {
     }
 
     private function macroItem(): array {
+        $from = $this->p;
         $path = [];
         while ($this->at('IDENT') && $this->at('DCOLON', 1)) { $path[] = $this->t[$this->p]->value; $this->p += 2; }
         $name = $this->expect('MACRO')->value;
@@ -335,7 +441,8 @@ class SynParser {
         }
         $args = $this->tokenTree();
         if ($args['delim'] !== 'LBRACE') $this->expect('SEMICOLON');
-        return ['k' => 'MacroItem', 'path' => $path, 'args' => $args];
+        // from..to: the tokens the invocation occupies, for splicing in its expansion
+        return ['k' => 'MacroItem', 'path' => $path, 'args' => $args, 'from' => $from, 'to' => $this->p - 1];
     }
 
     // Declarative macros 2.0: `macro name($x:expr) { .. }` / `macro name { .. }`.
@@ -1274,8 +1381,16 @@ class SynParser {
         }
         if ($t === 'AMP' || $t === 'AND') {
             $this->eatAmp();
-            $mut = $this->eat('MUT');
-            return ['k' => 'AddrOf', 'mut' => $mut, 'expr' => $this->unary($struct_ok), 'l' => $l];
+            // `&raw const place` / `&raw mut place` (raw_ref_op, used by addr_of!)
+            $raw = $this->atWord('raw') && ($this->at('CONST', 1) || $this->at('MUT', 1));
+            if ($raw) {
+                $this->p++;
+                $mut = $this->eat('MUT');
+                if (!$mut) $this->expect('CONST');
+            } else {
+                $mut = $this->eat('MUT');
+            }
+            return ['k' => 'AddrOf', 'raw' => $raw, 'mut' => $mut, 'expr' => $this->unary($struct_ok), 'l' => $l];
         }
         return $this->postfix($this->primary($struct_ok), $struct_ok);
     }
@@ -1512,10 +1627,12 @@ class SynParser {
     }
 
     private function macroCall(): array {
+        $from = $this->p;
         $path = [];
         while ($this->at('IDENT') && $this->at('DCOLON', 1)) { $path[] = $this->t[$this->p]->value; $this->p += 2; }
         $path[] = $this->expect('MACRO')->value;
-        return ['k' => 'MacroCall', 'path' => $path, 'args' => $this->tokenTree()];
+        $args = $this->tokenTree();
+        return ['k' => 'MacroCall', 'path' => $path, 'args' => $args, 'from' => $from, 'to' => $args['to']];
     }
 
     private function ifExpr(): array {

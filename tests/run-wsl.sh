@@ -45,6 +45,22 @@ if [ "${1:-}" = "--all" ]; then
         || status=1
     echo; echo "== rustc oracle"
     (cd "$dest" && php tools/rustc-oracle.php) || status=1
+    echo; echo "== macro expansion of core"
+    (cd "$dest" && php tools/expand-core.php) || status=1
+    echo; echo "== macro expansion vs rustc"
+    (cd "$dest" && php tools/macro-oracle.php | tail -n 1) || status=1
+    exit $status
+fi
+
+# wsl bash tests/run-wsl.sh --macros: expansion of core, and the macro cases
+# compared with rustc -Zunpretty=expanded.
+if [ "${1:-}" = "--macros" ]; then
+    shift
+    sync
+    status=0
+    (cd "$dest" && php tools/expand-core.php "$@") || status=1
+    echo
+    (cd "$dest" && php tools/macro-oracle.php "$@") || status=1
     exit $status
 fi
 

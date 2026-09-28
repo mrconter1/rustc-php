@@ -176,7 +176,17 @@ php tools/core-progress.php -v        # list every failing file with its error
 
 On Windows, `wsl bash tests/run-wsl.sh --core [--update|-v]` runs it from the WSL mirror, where the timings are not dominated by `/mnt/c`, and copies the baseline back.
 
-The stages are `lex`, `parse` and `roundtrip` (print the AST back and parse it again). The report groups failures by error, most common first, so the top line is the change that unblocks the most files. It also measures each stage's speed in lines per second and extrapolates to all of `core`, both on the `core` files that pass and on the test suite programs, including the full compile pipeline.
+The stages are `lex`, `syntax` (the full-grammar parser in `src/Syntax/SynParser.php`), `parse` (the older parser in `src/Parser.php`, which feeds the back end and only covers what can be compiled) and `roundtrip` (print that AST back and parse it again). The report groups failures by error, most common first, so the top line is the change that unblocks the most files. It also measures each stage's speed in lines per second and extrapolates to all of `core`, both on the `core` files that pass and on the test suite programs, including the full compile pipeline.
+
+### Macro expansion
+
+`src/Syntax/CrateExpander.php` loads a whole crate from its root file (following `mod` declarations and `#[path]`, evaluating `#[cfg]` for x86_64 Linux) and expands every `macro_rules!` and macro 2.0 invocation with `src/Syntax/MacroRules.php`: all fragment kinds, nested repetitions with separators, `$crate`, and metavariable expressions (`${index()}`, `${ignore(x)}`, `${count(x)}`). Compiler built-ins (`concat!`, `format_args!`, ...) are recognised but not expanded yet.
+
+```
+wsl bash tests/run-wsl.sh --macros
+```
+
+This runs `tools/expand-core.php`, which currently expands all 5955 non-built-in macro invocations in `core` to output that parses in its position, and `tools/macro-oracle.php`, which expands the crates in `tests/macro_cases/` both here and with `rustc -Zunpretty=expanded` and compares the two as syntax trees.
 
 `tests/core-baseline.json` records which files passed each stage; commit it with `--update` whenever the numbers go up. Each `--update` also appends a row to `tests/core-history.csv`.
 
