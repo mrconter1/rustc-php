@@ -117,8 +117,7 @@ final class MoveCheck {
         $path = self::path($p);
         foreach ($state as $moved => $_) {
             $moved = (string)$moved;
-            if ($moved === $path || str_starts_with($path, $moved . '.') || str_starts_with($path, $moved . '*')
-                || str_starts_with($moved, $path . '.') || str_starts_with($moved, $path . '*')) {
+            if ($moved === $path || self::within($path, $moved) || self::within($moved, $path)) {
                 $what = $how === 'borrow' ? 'borrow of moved value' : 'use of moved value';
                 throw new RustError("$what: " . $this->describe(new Place($p->local)) . " in `{$this->fnName}`");
             }
@@ -129,8 +128,14 @@ final class MoveCheck {
         $path = self::path($p);
         foreach (array_keys($state) as $moved) {
             $moved = (string)$moved;
-            if ($moved === $path || str_starts_with($moved, $path . '.') || str_starts_with($moved, $path . '*')) unset($state[$moved]);
+            if ($moved === $path || self::within($moved, $path)) unset($state[$moved]);
         }
+    }
+
+    // Is path $a inside path $b (a projection of it: field, deref, downcast, index)?
+    private static function within(string $a, string $b): bool {
+        if (!str_starts_with($a, $b) || strlen($a) === strlen($b)) return false;
+        return in_array($a[strlen($b)], ['.', '*', '@', '['], true);
     }
 
     private static function path(Place $p): string {
