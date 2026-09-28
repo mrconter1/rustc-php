@@ -20,6 +20,8 @@ class MacroRules {
     private int $steps = 0;
     private const STEP_LIMIT = 200000;
 
+    public ?string $file = null; // the file that defines it, for scoping
+
     public function __construct(public string $name) {}
 
     // $body: the tokens inside macro_rules! name { ... } (no outer braces).

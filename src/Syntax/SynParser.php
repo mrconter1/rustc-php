@@ -112,9 +112,10 @@ class SynParser {
         $stmts = [];
         while (!$this->at('EOF')) {
             if ($this->eat('SEMICOLON')) continue;
-            if (!$this->at('LET') && !$this->atItemStart() && !$this->at('MACRO')) {
+            if (!$this->at('LET') && !$this->atItemStart()) {
                 $expr = $this->exprStatementExpr();
-                if ($this->eat('SEMICOLON') || $this->blockLike($expr)) {
+                $brace_macro = $expr['k'] === 'MacroExpr' && $expr['mac']['args']['delim'] === 'LBRACE';
+                if ($this->eat('SEMICOLON') || $this->blockLike($expr) || ($brace_macro && !$this->at('EOF'))) {
                     $stmts[] = ['k' => 'ExprStmt', 'expr' => $expr];
                     continue;
                 }
@@ -303,13 +304,27 @@ class SynParser {
 
     // ---- items -----------------------------------------------------------------
 
+    // 'span' on items, statements, fields, variants and arms: the first and
+    // last token index, attributes and a separating comma included, so a
+    // #[cfg]-removed node can be cut out of the token stream.
     private function item(): array {
+        $from = $this->p;
         $attrs = $this->outerAttributes();
         $line = $this->tok()->line;
         $item = $this->itemAfterAttributes();
         $item['attrs'] = $attrs;
         $item['l'] = $line;
+        $item['span'] = [$from, $this->p - 1];
         return $item;
+    }
+
+    // Records a node's span, taking a following comma along with it.
+    private function spanWithComma(array $node, int $from, string $close): array {
+        $end = $this->p - 1;
+        if ($this->eat('COMMA')) $end = $this->p - 1;
+        elseif (!$this->at($close)) throw $this->error("Expected COMMA or $close");
+        $node['span'] = [$from, $end];
+        return $node;
     }
 
     // Also used for statements, which may be items.
@@ -498,12 +513,13 @@ class SynParser {
         $this->expect('LBRACE');
         $fields = [];
         while (!$this->eat('RBRACE')) {
+            $from = $this->p;
             $attrs = $this->outerAttributes();
             $vis = $this->visibility();
             $name = $this->at('INT_LIT') ? (string)$this->t[$this->p++]->value : $this->ident();
             $this->expect('COLON');
-            $fields[] = ['k' => 'Field', 'attrs' => $attrs, 'vis' => $vis, 'name' => $name, 'type' => $this->type()];
-            if (!$this->eat('COMMA')) { $this->expect('RBRACE'); break; }
+            $field = ['k' => 'Field', 'attrs' => $attrs, 'vis' => $vis, 'name' => $name, 'type' => $this->type()];
+            $fields[] = $this->spanWithComma($field, $from, 'RBRACE');
         }
         return $fields;
     }
@@ -512,10 +528,11 @@ class SynParser {
         $this->expect('LPAREN');
         $fields = [];
         while (!$this->eat('RPAREN')) {
+            $from = $this->p;
             $attrs = $this->outerAttributes();
             $vis = $this->visibility();
-            $fields[] = ['k' => 'TupleField', 'attrs' => $attrs, 'vis' => $vis, 'type' => $this->type()];
-            if (!$this->eat('COMMA')) { $this->expect('RPAREN'); break; }
+            $field = ['k' => 'TupleField', 'attrs' => $attrs, 'vis' => $vis, 'type' => $this->type()];
+            $fields[] = $this->spanWithComma($field, $from, 'RPAREN');
         }
         return $fields;
     }
@@ -527,6 +544,7 @@ class SynParser {
         $this->expect('LBRACE');
         $variants = [];
         while (!$this->eat('RBRACE')) {
+            $from = $this->p;
             $attrs = $this->outerAttributes();
             $this->visibility();
             $vname = $this->ident();
@@ -534,8 +552,7 @@ class SynParser {
             if ($this->at('LPAREN')) $variant['tuple'] = $this->tupleFields();
             elseif ($this->at('LBRACE')) $variant['fields'] = $this->namedFields();
             if ($this->eat('EQ')) $variant['discriminant'] = $this->expr();
-            $variants[] = $variant;
-            if (!$this->eat('COMMA')) { $this->expect('RBRACE'); break; }
+            $variants[] = $this->spanWithComma($variant, $from, 'RBRACE');
         }
         return ['k' => 'Enum', 'vis' => $vis, 'name' => $name, 'generics' => $generics, 'where' => $where, 'variants' => $variants];
     }
@@ -1179,6 +1196,13 @@ class SynParser {
     }
 
     private function statement(): array {
+        $from = $this->p;
+        $s = $this->statementInner();
+        $s['span'] = [$from, $this->p - 1];
+        return $s;
+    }
+
+    private function statementInner(): array {
         $l = $this->tok()->line;
         $attrs = $this->outerAttributes();
         if ($this->at('LET')) {
@@ -1198,7 +1222,7 @@ class SynParser {
             $item = $this->itemAfterAttributes();
             $item['attrs'] = $attrs;
             $item['l'] = $l;
-            return ['k' => 'ItemStmt', 'item' => $item, 'l' => $l];
+            return ['k' => 'ItemStmt', 'attrs' => $attrs, 'item' => $item, 'l' => $l];
         }
         // Macro statement: `name! { }` needs no semicolon; `name!(...)` may be
         // an expression continuing with `.method()` etc.
@@ -1589,7 +1613,8 @@ class SynParser {
         $fields = [];
         $base = null;
         while (!$this->eat('RBRACE')) {
-            $this->outerAttributes();
+            $from = $this->p;
+            $attrs = $this->outerAttributes();
             if ($this->eat('DOTDOT')) {
                 if (!$this->at('RBRACE')) $base = $this->expr();
                 $this->expect('RBRACE');
@@ -1597,8 +1622,7 @@ class SynParser {
             }
             $name = $this->at('INT_LIT') ? (string)$this->t[$this->p++]->value : $this->ident();
             $value = $this->eat('COLON') ? $this->expr() : null; // null: shorthand
-            $fields[] = ['name' => $name, 'value' => $value];
-            if (!$this->eat('COMMA')) { $this->expect('RBRACE'); break; }
+            $fields[] = $this->spanWithComma(['name' => $name, 'value' => $value, 'attrs' => $attrs], $from, 'RBRACE');
         }
         return ['k' => 'StructLit', 'path' => $path, 'fields' => $fields, 'base' => $base, 'l' => $l];
     }
@@ -1666,17 +1690,18 @@ class SynParser {
         $this->innerAttributes();
         $arms = [];
         while (!$this->eat('RBRACE')) {
+            $from = $this->p;
             $attrs = $this->outerAttributes();
             $pat = $this->pattern();
             $guard = null;
             if ($this->eat('IF')) $guard = $this->at('LET') ? $this->condition() : $this->expr(); // if_let_guard
             $this->expect('FAT_ARROW');
             $body = $this->atBlockLikeStart() ? $this->exprStatementExpr() : $this->expr();
-            $arms[] = ['attrs' => $attrs, 'pat' => $pat, 'guard' => $guard, 'body' => $body];
             // A block-like arm needs no comma.
-            if (!$this->eat('COMMA') && !$this->blockLike($body) && !$this->at('RBRACE')) {
-                throw $this->error('Expected COMMA');
-            }
+            $end = $this->p - 1;
+            if ($this->eat('COMMA')) $end = $this->p - 1;
+            elseif (!$this->blockLike($body) && !$this->at('RBRACE')) throw $this->error('Expected COMMA');
+            $arms[] = ['attrs' => $attrs, 'pat' => $pat, 'guard' => $guard, 'body' => $body, 'span' => [$from, $end]];
         }
         return ['k' => 'Match', 'scrutinee' => $scrutinee, 'arms' => $arms, 'l' => $l];
     }

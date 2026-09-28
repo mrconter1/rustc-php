@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Download the pinned Rust release's `core` source into corpus/ (git-ignored).
+# Download the pinned Rust release's `core` source, and the stdarch and
+# portable-simd crates it includes, into corpus/ (git-ignored).
 #
 #   bash tools/fetch-core.sh
 #
@@ -13,8 +14,8 @@ sha256="31f24996dfec6498f8c7974d358792400f9bdb6e9eec85094488cfb7af313a91"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 dest="$root/corpus/rust-$version"
-if [ -d "$dest/core/src" ]; then
-    echo "Already present: $dest/core"
+if [ -d "$dest/core/src" ] && [ -d "$dest/stdarch" ] && [ -d "$dest/portable-simd" ]; then
+    echo "Already present: $dest"
     exit 0
 fi
 
@@ -26,7 +27,11 @@ curl -sSfL "https://static.rust-lang.org/dist/rust-src-$version.tar.xz" -o "$arc
 echo "$sha256  $archive" | sha256sum -c --quiet -
 
 inner="rust-src-$version/rust-src/lib/rustlib/src/rust/library"
-tar -xJf "$archive" -C "$tmp" "$inner/core"
+# core, plus the SIMD crates it includes by #[path] (core::arch, core::simd).
+tar -xJf "$archive" -C "$tmp" "$inner/core" "$inner/stdarch" "$inner/portable-simd"
 mkdir -p "$dest"
-mv "$tmp/$inner/core" "$dest/core"
+for lib in core stdarch portable-simd; do
+    rm -rf "$dest/$lib"
+    mv "$tmp/$inner/$lib" "$dest/$lib"
+done
 echo "Fetched $(find "$dest/core/src" -name '*.rs' | wc -l) files into $dest/core"

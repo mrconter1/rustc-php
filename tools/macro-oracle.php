@@ -96,7 +96,7 @@ function canon(mixed $node, array $tokens): mixed {
     }
     $out = [];
     foreach ($node as $k => $v) {
-        if (in_array($k, ['l', 'from', 'to'], true)) continue;
+        if (in_array($k, ['l', 'from', 'to', 'span'], true)) continue;
         $out[$k] = canon($v, $tokens);
     }
     return $out;

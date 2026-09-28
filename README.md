@@ -186,7 +186,9 @@ The stages are `lex`, `syntax` (the full-grammar parser in `src/Syntax/SynParser
 wsl bash tests/run-wsl.sh --macros
 ```
 
-This runs `tools/expand-core.php`, which currently expands all 5955 non-built-in macro invocations in `core` to output that parses in its position, and `tools/macro-oracle.php`, which expands the crates in `tests/macro_cases/` both here and with `rustc -Zunpretty=expanded` and compares the two as syntax trees.
+This runs `tools/expand-core.php`, which expands every non-built-in macro invocation in `core` (8808, including the stdarch and portable-simd crates `core` includes) to output that parses in its position, and `tools/macro-oracle.php`, which expands the crates in `tests/macro_cases/` both here and with `rustc -Zunpretty=expanded` and compares the two as syntax trees.
+
+`tools/core-macro-oracle.php` does the same for the whole of `core`: our expansion (modules inlined, `#[cfg]`-removed code cut out) against rustc's 310k-line expansion, module by module and item by item. Currently 14,074 items are identical to rustc's, 1,693 more match by kind and name (they still hold built-in macros, which rustc expands and we do not), and none differ. It is part of `run-wsl.sh --all`.
 
 `tests/core-baseline.json` records which files passed each stage; commit it with `--update` whenever the numbers go up. Each `--update` also appends a row to `tests/core-history.csv`.
 

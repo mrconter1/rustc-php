@@ -9,10 +9,10 @@ require_once __DIR__ . '/MacroRules.php';
 // every macro invocation, recursively, re-parsing each output in the position
 // the invocation was in (item, statement, expression, type, pattern).
 //
-// Scoping is simplified: every definition in the crate is visible
-// everywhere, and a later definition of the same name replaces an earlier
-// one only within its own file. Hygiene is ignored. Built-in macros
-// (concat!, format_args!, ...) are recognised and counted, not expanded.
+// Scoping is simplified: a definition in the invocation's own file wins
+// (the latest one), otherwise any definition in the crate is used. Hygiene is
+// ignored. include!(".."), in item position, is done; the other built-in
+// macros (concat!, format_args!, ...) are recognised and counted, not expanded.
 class CrateExpander {
     private const MAX_DEPTH = 64;
 
@@ -49,30 +49,34 @@ class CrateExpander {
     public array $contexts = [];
     public array $splices = [];
     private int $next_ctx = 0;
+    public array $ctx_file = []; // context id => the source file it comes from
 
     public function load(string $root_file): void {
         $this->loadFile($root_file, true);
-        foreach ($this->files as $path => $f) $this->collectMacros($f['ast']['items'], $f['tokens']);
+        foreach ($this->files as $path => $f) $this->collectMacros($f['ast']['items'], $f['tokens'], $path);
     }
 
     public function expandAll(): void {
         foreach ($this->files as $path => $f) {
             $this->contexts[$path] = $f['tokens'];
+            $this->ctx_file[$path] = $path;
             $this->walk($f['ast'], $f['tokens'], 0, $path);
         }
     }
 
     // ---- loading -----------------------------------------------------------------
 
-    private function loadFile(string $path, bool $is_mod_rs): void {
+    // Returns the loaded file's real path, or null.
+    private function loadFile(string $path, bool $is_mod_rs): ?string {
         $real = realpath($path);
-        if ($real === false) { $this->load_errors[] = "missing file $path"; return; }
-        if (isset($this->files[$real])) return;
+        if ($real === false) { $this->load_errors[] = "missing file $path"; return null; }
+        if (isset($this->files[$real])) return $real;
         $tokens = (new Lexer(file_get_contents($real)))->tokenize();
         $ast = (new SynParser($tokens))->parseFile();
-        $ast['items'] = $this->activeItems($ast['items'], $tokens);
+        $ast['items'] = $this->activeItems($ast['items'], $tokens, $real);
         $this->files[$real] = ['tokens' => $tokens, 'ast' => $ast];
         $this->loadModules($ast['items'], $tokens, $real, $is_mod_rs, []);
+        return $real;
     }
 
     // `mod name;` declared in $file, inside inline modules $inline (names).
@@ -85,36 +89,59 @@ class CrateExpander {
             }
             $dir = dirname($file);
             $path_attr = $this->attrValue($item['attrs'], $tokens, 'path');
-            if ($path_attr !== null && !$inline) {
-                $this->loadFile($dir . '/' . $path_attr, str_ends_with($path_attr, 'mod.rs'));
-                continue;
-            }
             $base = $is_mod_rs ? $dir : $dir . '/' . pathinfo($file, PATHINFO_FILENAME);
             if ($inline) $base .= '/' . implode('/', $inline);
-            if ($path_attr !== null) { $this->loadFile($base . '/' . $path_attr, false); continue; }
             $name = $item['name'];
-            if (is_file("$base/$name.rs")) $this->loadFile("$base/$name.rs", false);
-            elseif (is_file("$base/$name/mod.rs")) $this->loadFile("$base/$name/mod.rs", true);
-            else $this->load_errors[] = "module $name not found under $base";
+            if ($path_attr !== null && !$inline) {
+                $child = $this->loadFile($dir . '/' . $path_attr, str_ends_with($path_attr, 'mod.rs'));
+            } elseif ($path_attr !== null) {
+                $child = $this->loadFile($base . '/' . $path_attr, false);
+            } elseif (is_file("$base/$name.rs")) {
+                $child = $this->loadFile("$base/$name.rs", false);
+            } elseif (is_file("$base/$name/mod.rs")) {
+                $child = $this->loadFile("$base/$name/mod.rs", true);
+            } else {
+                $child = null;
+                $this->load_errors[] = "module $name not found under $base";
+            }
+            // In the rebuilt source, `mod name;` becomes `mod name { <file> }`:
+            // the `;` (the item's last token) is replaced.
+            if ($child !== null) $this->splices[$file][] = [$item['span'][1], $item['span'][1], $child, 'mod'];
         }
     }
 
-    // #[name = "value"] -> value
+    // #[name = "value"] -> value; also inside #[cfg_attr(pred, name = "value")]
+    // when the predicate holds.
     private function attrValue(array $attrs, array $tokens, string $name): ?string {
         foreach ($attrs as $a) {
-            $t = $tokens[$a['from'] + 1] ?? null;
-            if ($t && $t->type === 'IDENT' && $t->value === $name && ($tokens[$a['from'] + 2]->type ?? '') === 'EQ') {
-                return (string)$tokens[$a['from'] + 3]->value;
+            $pos = $a['from'] + 1;
+            $t = $tokens[$pos] ?? null;
+            if ($t && $t->value === 'cfg_attr' && ($tokens[$pos + 1]->type ?? '') === 'LPAREN') {
+                $p = $pos + 2;
+                if (!$this->cfgPredicate($tokens, $p)) continue;
+                // the attributes after the predicate: name = "value", ...
+                while ($p < $a['to'] && $tokens[$p]->type === 'COMMA') {
+                    $p++;
+                    if ($tokens[$p]->value === $name && $tokens[$p + 1]->type === 'EQ') return (string)$tokens[$p + 2]->value;
+                    while ($p < $a['to'] - 1 && $tokens[$p]->type !== 'COMMA') $p++;
+                }
+                continue;
+            }
+            if ($t && $t->type === 'IDENT' && $t->value === $name && ($tokens[$pos + 1]->type ?? '') === 'EQ') {
+                return (string)$tokens[$pos + 2]->value;
             }
         }
         return null;
     }
 
-    private function activeItems(array $items, array $tokens): array {
+    private function activeItems(array $items, array $tokens, string $file): array {
         $out = [];
         foreach ($items as $item) {
-            if (!$this->cfgActive($item['attrs'] ?? [], $tokens)) continue;
-            if ($item['k'] === 'Mod' && $item['items'] !== null) $item['items'] = $this->activeItems($item['items'], $tokens);
+            if (!$this->cfgActive($item['attrs'] ?? [], $tokens)) {
+                $this->splices[$file][] = [$item['span'][0], $item['span'][1], null, 'remove'];
+                continue;
+            }
+            if ($item['k'] === 'Mod' && $item['items'] !== null) $item['items'] = $this->activeItems($item['items'], $tokens, $file);
             $out[] = $item;
         }
         return $out;
@@ -160,9 +187,10 @@ class CrateExpander {
 
     // ---- definitions ---------------------------------------------------------------
 
-    private function collectMacros(array $items, array $tokens): void {
+    private function collectMacros(array $items, array $tokens, ?string $file = null): void {
         foreach ($items as $item) {
-            if ($item['k'] === 'Mod' && $item['items'] !== null) { $this->collectMacros($item['items'], $tokens); continue; }
+            if ($item['k'] === 'Mod' && $item['items'] !== null) { $this->collectMacros($item['items'], $tokens, $file); continue; }
+            $before = count($this->macros[$item['name'] ?? ''] ?? []);
             try {
                 if ($item['k'] === 'MacroRules' && $this->hasAttr($item['attrs'] ?? [], $tokens, 'rustc_builtin_macro')) {
                     $this->builtin_defs[$item['name']] = true;
@@ -183,6 +211,7 @@ class CrateExpander {
                 $this->stats['bad_definition']++;
                 $this->failures['bad definition'][$item['name']] = ($this->failures['bad definition'][$item['name']] ?? 0) + 1;
             }
+            foreach (array_slice($this->macros[$item['name'] ?? ''] ?? [], $before) as $def) $def->file = $file;
         }
     }
 
@@ -204,7 +233,11 @@ class CrateExpander {
 
     private function walk(mixed $node, array $tokens, int $depth, string $ctx): void {
         if (!is_array($node)) return;
-        if (isset($node['attrs']) && is_array($node['attrs']) && !$this->cfgActive($node['attrs'], $tokens)) return;
+        if (isset($node['attrs']) && is_array($node['attrs']) && !$this->cfgActive($node['attrs'], $tokens)) {
+            // Removed by #[cfg]; cut it out of the rebuilt source too.
+            if (isset($node['span'])) $this->splices[$ctx][] = [$node['span'][0], $node['span'][1], null, 'remove'];
+            return;
+        }
         $kind = $node['k'] ?? null;
         if ($kind !== null && isset(self::INVOCATIONS[$kind])) {
             $mac = $kind === 'MacroItem'
@@ -215,7 +248,7 @@ class CrateExpander {
         }
         // A macro_rules! inside a function body is visible from there on.
         if ($kind === 'ItemStmt' && in_array($node['item']['k'], ['MacroRules', 'Macro2'], true)) {
-            $this->collectMacros([$node['item']], $tokens);
+            $this->collectMacros([$node['item']], $tokens, $this->ctx_file[$ctx] ?? null);
             return;
         }
         if ($kind === 'MacroRules' || $kind === 'Macro2' || $kind === 'TokenTree') return;
@@ -226,27 +259,35 @@ class CrateExpander {
 
     private function expandInvocation(array $mac, array $tokens, string $position, int $depth, string $ctx): void {
         $name = end($mac['path']);
-        if (in_array($name, self::BUILTINS, true) || isset($this->builtin_defs[$name])) {
-            $this->stats['builtin']++;
-            // Their arguments may still contain invocations (assert!(matches!(..))).
-            return;
-        }
-        if (!isset($this->macros[$name])) { $this->fail('unknown', $name, 'unknown macro'); return; }
-        if ($depth >= self::MAX_DEPTH) { $this->fail('too_deep', $name, 'recursion limit'); return; }
-
+        $file = $this->ctx_file[$ctx] ?? null;
         $input = $this->interior($mac['args'], $tokens);
-        $output = null;
-        $error = null;
-        // The last definition that matches wins (later ones shadow earlier).
-        foreach (array_reverse($this->macros[$name]) as $def) {
-            try {
-                $output = $def->expand($input);
-                break;
-            } catch (RuntimeException $e) {
-                $error = $e->getMessage();
+        if ($name === 'include' && $position === 'item') {
+            // include!("file.rs") in item position: the file's items, parsed
+            // relative to the including file's directory.
+            $output = $this->includeTokens($input, $file);
+            if ($output === null) { $this->fail('no_rule', $name, 'include! file not found'); return; }
+        } elseif (in_array($name, self::BUILTINS, true) || isset($this->builtin_defs[$name])) {
+            $this->stats['builtin']++;
+            return;
+        } else {
+            if (!isset($this->macros[$name])) { $this->fail('unknown', $name, 'unknown macro'); return; }
+            if ($depth >= self::MAX_DEPTH) { $this->fail('too_deep', $name, 'recursion limit'); return; }
+            $output = null;
+            $error = null;
+            // Definitions in the invocation's own file come first (textual
+            // scoping), the latest first; then the rest of the crate.
+            $defs = array_reverse($this->macros[$name]);
+            usort($defs, fn($a, $b) => ($b->file === $file) <=> ($a->file === $file));
+            foreach ($defs as $def) {
+                try {
+                    $output = $def->expand($input);
+                    break;
+                } catch (RuntimeException $e) {
+                    $error = $e->getMessage();
+                }
             }
+            if ($output === null) { $this->fail('no_rule', $name, $error ?? 'no rule matched'); return; }
         }
-        if ($output === null) { $this->fail('no_rule', $name, $error ?? 'no rule matched'); return; }
 
         $last = $tokens[$mac['args']['to']];
         $out_tokens = [...self::joinMacroNames($output), new Token('EOF', null, $last->line, $last->column)];
@@ -266,11 +307,22 @@ class CrateExpander {
         $this->stats['expanded']++;
         $out_ctx = '#' . $this->next_ctx++;
         $this->contexts[$out_ctx] = $out_tokens;
+        $this->ctx_file[$out_ctx] = $file;
         $this->splices[$ctx][] = [$mac['from'], $mac['to'], $out_ctx, $position];
         // Definitions made by the expansion become visible, then nested
         // invocations are expanded.
-        if ($position === 'item') $this->collectMacros($tree['items'], $out_tokens);
+        if ($position === 'item') $this->collectMacros($tree['items'], $out_tokens, $file);
         $this->walk($tree, $out_tokens, $depth + 1, $out_ctx);
+    }
+
+    // include!("path") -> the tokens of that file (without EOF), or null.
+    private function includeTokens(array $input, ?string $file): ?array {
+        if ($file === null || count($input) !== 1 || $input[0]->type !== 'STR_LIT') return null;
+        $path = realpath(dirname($file) . '/' . $input[0]->value);
+        if ($path === false) return null;
+        $tokens = (new Lexer(file_get_contents($path)))->tokenize();
+        array_pop($tokens);
+        return $tokens;
     }
 
     // The source of a context with every expanded invocation replaced by its
@@ -285,8 +337,17 @@ class CrateExpander {
         $i = 0;
         $n = count($tokens);
         foreach ($splices as [$from, $to, $out_ctx, $position]) {
+            if ($from < $i) continue; // inside a region already replaced
             for (; $i < $from; $i++) if ($tokens[$i]->type !== 'EOF') $out[] = $tokens[$i];
+            $i = $to + 1;
+            if ($position === 'remove') continue;
             $inner = $this->expandedTokens($out_ctx);
+            if ($position === 'mod') {
+                $out[] = new Token('LBRACE', '{', 0, 0);
+                array_push($out, ...$inner);
+                $out[] = new Token('RBRACE', '}', 0, 0);
+                continue;
+            }
             if ($position === 'expr' || $position === 'pat' || $position === 'type') {
                 $out[] = new Token('LPAREN', '(', 0, 0);
                 array_push($out, ...$inner);
@@ -294,7 +355,6 @@ class CrateExpander {
             } else {
                 array_push($out, ...$inner);
             }
-            $i = $to + 1;
         }
         for (; $i < $n; $i++) if ($tokens[$i]->type !== 'EOF') $out[] = $tokens[$i];
         return $out;
