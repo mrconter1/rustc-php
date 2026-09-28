@@ -85,6 +85,11 @@ class Lowering {
                     if ($tree['k'] !== 'UsePath' || $tree['alias'] !== null) throw self::unsupported('This use form', $l);
                     $b['uses'][] = new UseNode($tree['path'], $l);
                     break;
+                case 'MacroRules':
+                case 'Macro2':
+                    break; // definitions; their uses are expanded before lowering
+                case 'MacroItem':
+                    throw new RuntimeException("Unknown macro '" . end($item['path']) . "!' at line $l, column 1");
                 default:
                     throw self::unsupported("A {$item['k']} item", $l);
             }
@@ -276,6 +281,7 @@ class Lowering {
                 if (!$s['semi']) return [new ReturnNode($value, $value->line ?? $l, true)];
                 return [new ExprStmtNode($value, $value->line ?? $l)];
             case 'ItemStmt':
+                if (in_array($s['item']['k'], ['MacroRules', 'Macro2'], true)) return []; // expanded already
                 throw self::unsupported('An item inside a function', $l);
         }
         throw self::unsupported("The statement {$s['k']}", $l);

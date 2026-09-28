@@ -43,6 +43,11 @@ class SynParser {
         return $this->p;
     }
 
+    // Parse from a given token index (positions in the tree stay absolute).
+    public function seek(int $p): void {
+        $this->p = $p;
+    }
+
     public function atEnd(): bool {
         return $this->at('EOF');
     }

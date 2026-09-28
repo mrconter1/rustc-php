@@ -278,6 +278,13 @@ class CrateExpander {
             $this->builtin_left[$name . "! in " . $position][] = SynPrinter::tokensToString(array_slice($input, 0, 12));
             return;
         } else {
+            if (!isset($this->macros[$name]) && in_array($name, self::FORMAT_LIKE, true)) {
+                // println!("..", args) and friends: expand macros used in the
+                // arguments, as rustc does when it expands them to format_args!.
+                $this->walkFormatArgs($mac['args'], $tokens, $depth, $ctx);
+                $this->stats['builtin']++;
+                return;
+            }
             if (!isset($this->macros[$name])) { $this->fail('unknown', $name, 'unknown macro'); return; }
             if ($depth >= self::MAX_DEPTH) { $this->fail('too_deep', $name, 'recursion limit'); return; }
             $output = null;
@@ -321,6 +328,28 @@ class CrateExpander {
         // invocations are expanded.
         if ($position === 'item') $this->collectMacros($tree['items'], $out_tokens, $file);
         $this->walk($tree, $out_tokens, $depth + 1, $out_ctx);
+    }
+
+    // Macros whose arguments are a format string and expressions, and which
+    // this compiler provides itself when no macro_rules! defines them.
+    private const FORMAT_LIKE = ['println', 'print', 'eprintln', 'eprint', 'format', 'write', 'writeln'];
+
+    // Parses `("fmt", a, b)` (or `(dest, "fmt", a)`) in place and expands the
+    // invocations inside the argument expressions.
+    private function walkFormatArgs(array $args, array $tokens, int $depth, string $ctx): void {
+        if ($args['delim'] !== 'LPAREN') return;
+        $parser = new SynParser($tokens);
+        $parser->seek($args['from'] + 1);
+        try {
+            while ($parser->pos() < $args['to']) {
+                $expr = $parser->fragment('expr');
+                $this->walk($expr, $tokens, $depth + 1, $ctx);
+                if ($parser->pos() >= $args['to']) break;
+                $parser->fragment('tt'); // the comma
+            }
+        } catch (RuntimeException) {
+            // not plain expressions; leave the arguments as they are
+        }
     }
 
     // Output tokens for the built-in macros implemented so far, written the
@@ -573,7 +602,9 @@ class CrateExpander {
     // (recursively expanded) output: what rustc -Zunpretty=expanded shows,
     // except that expression outputs get parentheses, standing in for the
     // grouping the AST keeps. Built-in invocations stay as written.
-    public function expandedTokens(string $ctx): array {
+    // $inline_mods: false keeps `mod name;` as it is, for a compiler that
+    // loads module files itself.
+    public function expandedTokens(string $ctx, bool $inline_mods = true): array {
         $tokens = $this->contexts[$ctx];
         $splices = $this->splices[$ctx] ?? [];
         usort($splices, fn($a, $b) => $a[0] <=> $b[0]);
@@ -585,7 +616,11 @@ class CrateExpander {
             for (; $i < $from; $i++) if ($tokens[$i]->type !== 'EOF') $out[] = $tokens[$i];
             $i = $to + 1;
             if ($position === 'remove') continue;
-            $inner = $this->expandedTokens($out_ctx);
+            if ($position === 'mod' && !$inline_mods) {
+                for ($j = $from; $j <= $to; $j++) $out[] = $tokens[$j];
+                continue;
+            }
+            $inner = $this->expandedTokens($out_ctx, $inline_mods);
             if ($position === 'mod') {
                 $out[] = new Token('LBRACE', '{', 0, 0);
                 array_push($out, ...$inner);

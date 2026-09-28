@@ -4,6 +4,7 @@ require_once __DIR__ . '/Token.php';
 require_once __DIR__ . '/Lexer.php';
 require_once __DIR__ . '/Parser.php';
 require_once __DIR__ . '/Syntax/Lowering.php';
+require_once __DIR__ . '/Syntax/CrateExpander.php';
 require_once __DIR__ . '/Ast.php';
 
 class ModuleResolver {
@@ -18,11 +19,37 @@ class ModuleResolver {
 
         $this->module_tree = $this->loadModuleTree($root_file, '');
 
+        // A program that defines macros is expanded first, by the same
+        // expander that reproduces rustc's expansion of core.
+        if (getenv('RUSTC_PHP_FRONTEND') !== 'old' && $this->definesMacros($this->module_tree)) {
+            $this->expander = new CrateExpander();
+            $this->expander->load($root_file);
+            $this->expander->expandAll();
+            $s = $this->expander->stats;
+            if ($s['no_rule'] || $s['bad_output'] || $s['bad_definition'] || $s['too_deep']) {
+                $reason = array_key_first($this->expander->failures);
+                $macro = array_key_first($this->expander->failures[$reason]);
+                throw new RuntimeException("Macro expansion failed for $macro!: $reason");
+            }
+        }
+
         $this->parseAllModules($this->module_tree);
 
         $import_maps = $this->resolveImports($this->module_tree);
 
         return $this->flatten($this->module_tree, $import_maps);
+    }
+
+    private ?CrateExpander $expander = null;
+
+    private function definesMacros(array $tree): bool {
+        foreach ($tree['tokens'] as $t) {
+            if ($t->type === Token::MACRO && $t->value === 'macro_rules') return true;
+        }
+        foreach ($tree['children'] as $child) {
+            if ($this->definesMacros($child)) return true;
+        }
+        return false;
     }
 
     private function readSource(string $file): string {
@@ -292,7 +319,12 @@ class ModuleResolver {
             $parser = new Parser($tokens, $extra_struct, $extra_enum);
             $tree['ast'] = $parser->parse();
         } else {
-            // The full-grammar parser, lowered to the AST the back end takes.
+            // The full-grammar parser, lowered to the AST the back end takes;
+            // with macros expanded when the program defines any.
+            if ($this->expander !== null && isset($this->expander->contexts[$tree['file']])) {
+                $last = end($tokens);
+                $tokens = [...$this->expander->expandedTokens($tree['file'], false), new Token(Token::EOF, null, $last->line, $last->column)];
+            }
             $syntax = (new SynParser($tokens))->parseFile();
             $tree['ast'] = (new Lowering($extra_struct, $extra_enum))->lower($syntax, $tokens);
         }
