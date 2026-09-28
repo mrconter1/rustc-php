@@ -76,6 +76,7 @@ final class Resolver {
     public Def $root;
     public ?Def $prelude = null;
     public ?Def $cratePrelude = null; // the target of the crate's #[prelude_import]
+    public array $externPrelude = [];  // `extern crate x as y` names, visible in every module
     public array $impls = [];        // every impl Def in the crate (and prelude)
     public array $blockScopes = [];  // block key => anonymous module Def
     public array $all = [];          // every Def, by id
@@ -122,7 +123,7 @@ final class Resolver {
                 return;
             case 'ExternCrate':
                 // `extern crate self as core;` names this crate
-                if ($item['name'] === 'self' && $item['alias'] !== null) $module->types[$item['alias']] = $this->root;
+                if ($item['name'] === 'self' && $item['alias'] !== null) $this->externPrelude[$item['alias']] = $this->root;
                 return;
             case 'Fn':
                 $f = $this->newDef('fn', $item['name'], $module, $item);
@@ -376,6 +377,7 @@ final class Resolver {
             $r = $this->lookupIn($d, $name, $ns);
             if ($r !== null) return $r;
         }
+        if ($ns === 'types' && isset($this->externPrelude[$name])) return $this->externPrelude[$name];
         if ($this->cratePrelude !== null) {
             $r = $this->lookupIn($this->cratePrelude, $name, $ns);
             if ($r !== null) return $r;

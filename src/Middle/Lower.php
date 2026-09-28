@@ -438,10 +438,20 @@ final class Lower {
                     if ($env['infer'] === null) throw $this->err("missing generics for `{$d->name}`", $node);
                     for ($i = 0; $i < $want; $i++) $args[] = $env['infer']->fresh();
                 }
+                if (count($args) < $want) {
+                    $gs = array_values(array_filter($d->syn['generics'] ?? [], fn($g) => $g['k'] === 'TypeParam' || $g['k'] === 'ConstParam'));
+                    $denv = $this->envFor($d);
+                    for ($i = count($args); $i < $want; $i++) {
+                        $def = $gs[$i]['default'] ?? null;
+                        if ($def === null) break;
+                        $args[] = $gs[$i]['k'] === 'ConstParam' ? $this->arrayLen($def, $denv) : $this->lowerTy($def, $denv);
+                    }
+                }
                 if (count($args) !== $want) throw $this->err("this struct takes $want generic arguments but " . count($args) . " were supplied", $node);
                 return Ty::adt($d, $args);
             case 'type':
-                $aenv = ['params' => [], 'self' => null, 'infer' => $env['infer'], 'scope' => $d->scope()];
+                $aenv = $this->envFor($d);
+                $aenv['infer'] = $env['infer'];
                 $ty = $this->lowerTy($d->syn['type'], $aenv);
                 $map = [];
                 foreach ($this->ownParams($d) as $i => $p) $map[$p->owner . ':' . $p->index] = $args[$i] ?? $env['infer']?->fresh() ?? Ty::unit();
@@ -607,6 +617,56 @@ final class Lower {
             }
         }
         return $this->opaqueBoundsCache[$o->key] = $out;
+    }
+
+    private function boundsOfAny(Ty $t): array {
+        if ($t instanceof TyParam) return $this->boundsOf($t);
+        if ($t instanceof TyProj) return $this->boundsOfProj($t);
+        return $this->boundsOfOpaqueOrDyn($t);
+    }
+
+    // The bounds of an associated type projection: those declared on the
+    // associated type (`type Searcher: Searcher<'a>;`), and the current
+    // item's where clauses about it (`where I::Item: Clone`).
+    private function boundsOfProj(TyProj $p): array {
+        $out = [];
+        $item = $p->trait->assoc[$p->name] ?? null;
+        if ($item !== null && $item->kind === 'type') {
+            $ienv = $this->envFor($item);
+            $map = [$p->trait->id . ':-1' => $p->self];
+            foreach ($this->ownParams($p->trait) as $i => $prm) if (isset($p->args[$i])) $map[$prm->owner . ':' . $prm->index] = $p->args[$i];
+            foreach ($item->syn['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $tr = $this->traitRef($b['path'], $ienv, $item->syn);
+                if ($tr !== null) $out[] = [$tr[0], array_map(fn($a) => Ty::subst($a, $map), $tr[1]), array_map(fn($a) => Ty::subst($a, $map), $tr[2] ?? [])];
+            }
+        }
+        for ($d = $this->fn ?? null; $d !== null && !in_array($d->kind, ['mod', 'block'], true); $d = $d->parent) {
+            if (!isset($d->syn['where'])) continue;
+            $env = $this->envFor($d);
+            foreach ($d->syn['where'] as $w) {
+                if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) < 2) continue;
+                try {
+                    $wt = $this->lowerTy($w['type'], $env);
+                } catch (RustError) {
+                    continue;
+                }
+                if ($wt !== $p) continue;
+                foreach ($w['bounds'] as $b) {
+                    if ($b['k'] !== 'TraitBound') continue;
+                    $tr = $this->traitRef($b['path'], $env, $d->syn);
+                    if ($tr !== null) $out[] = $tr;
+                }
+            }
+        }
+        for ($i = 0; $i < count($out); $i++) {
+            foreach ($out[$i][0]->syn['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $sup = $this->traitRef($b['path'], $this->envFor($out[$i][0]), $out[$i][0]->syn);
+                if ($sup !== null && !in_array($sup[0], array_column($out, 0), true)) $out[] = $sup;
+            }
+        }
+        return $out;
     }
 
     // Opaque types and trait objects behave like a parameter bounded by
@@ -2534,6 +2594,17 @@ final class Lower {
                 [$p, $t] = $step;
                 continue;
             }
+            if ($t instanceof TyArray) {
+                // `[T; N]` unsizes to `[T]` (`arr.len()`, `arr.iter()`)
+                $st = Ty::slice($t->elem);
+                $r = $this->temp(Ty::ref($t, true));
+                $this->assign($r, ['ref', true, $p]);
+                $sr = $this->temp(Ty::ref($st, true));
+                $this->assign($sr, ['cast', ['copy', $r], Ty::ref($st, true)]);
+                $p = $sr->project('deref', null, $st);
+                $t = $st;
+                continue;
+            }
             throw $this->err("no method named `{$e['name']}` found for `" . $this->inf->deep($rt) . "` in the current scope", $e);
         }
         [$fn, $implArgs, $self] = $found;
@@ -2591,8 +2662,8 @@ final class Lower {
             $self = $this->instImplSelf($im, $implArgs);
             if ($this->inf->probe(fn() => $this->inf->unify($self, $t))) return [$fn, $implArgs, $self];
         }
-        if ($t instanceof TyParam || $t instanceof TyOpaque || $t instanceof TyDyn) {
-            foreach ($t instanceof TyParam ? $this->boundsOf($t) : $this->boundsOfOpaqueOrDyn($t) as [$tr, $targs]) {
+        if ($t instanceof TyParam || $t instanceof TyOpaque || $t instanceof TyDyn || $t instanceof TyProj) {
+            foreach ($this->boundsOfAny($t) as [$tr, $targs]) {
                 $fn = $tr->assoc[$name] ?? null;
                 if ($fn !== null && $fn->kind === 'fn') return [$fn, [$t, ...$targs], $t];
             }
@@ -2774,8 +2845,8 @@ final class Lower {
             foreach ($this->boundsOf($t) as [$tr]) if ($tr === $trait) return true;
             return false;
         }
-        if ($t instanceof TyOpaque || $t instanceof TyDyn) {
-            foreach ($this->boundsOfOpaqueOrDyn($t) as [$tr]) if ($tr === $trait) return true;
+        if ($t instanceof TyOpaque || $t instanceof TyDyn || $t instanceof TyProj) {
+            foreach ($this->boundsOfAny($t) as [$tr]) if ($tr === $trait) return true;
             return $this->selectImpl($trait, $t, $targs, $inf) !== null; // blanket impls
         }
         return $this->selectImpl($trait, $t, $targs, $inf) !== null;
