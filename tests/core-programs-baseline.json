@@ -1,6 +1,8 @@
 [
+    "chars",
     "cmp_mem",
     "int_methods",
+    "iter_adapters",
     "option_map",
     "option_result",
     "range_loop"

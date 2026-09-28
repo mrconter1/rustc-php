@@ -90,7 +90,9 @@ final class Lower {
 
     // A trait path (`Greet`, `Into<u8>`) to [trait Def, [Ty args]], or null
     // when it names nothing this compiler knows.
-    private function traitRef(?array $path, array $env, ?array $node): ?array {
+    // $boundSelf: the type the bound is on (`B` in `B: PartialEq`), which a
+    // defaulted trait parameter (`Rhs = Self`) stands for.
+    private function traitRef(?array $path, array $env, ?array $node, ?Ty $boundSelf = null): ?array {
         if ($path === null || $path['k'] !== 'Path') return null;
         $names = array_map(fn($s) => $s['name'], $path['segs']);
         $res = $this->r->resolvePath($names, 'types', $env['scope'] ?? $this->scopeDef ?? $this->r->root);
@@ -111,7 +113,7 @@ final class Lower {
             if ($g['k'] === 'TypeParam' && !isset($args[$i]) && $g['default'] !== null) {
                 $tenv = $this->envFor($res[0]);
                 $d = $this->lowerTy($g['default'], $tenv);
-                $args[$i] = Ty::subst($d, [$res[0]->id . ':-1' => $env['self'] ?? $this->selfParam($res[0])]);
+                $args[$i] = Ty::subst($d, [$res[0]->id . ':-1' => $boundSelf ?? $env['self'] ?? $this->selfParam($res[0])]);
             }
         }
         return [$res[0], $args, $eqs];
@@ -756,7 +758,7 @@ final class Lower {
                 if ($wt !== $p) continue;
                 foreach ($w['bounds'] as $b) {
                     if ($b['k'] !== 'TraitBound') continue;
-                    $tr = $this->traitRef($b['path'], $env, $d->syn);
+                    $tr = $this->traitRef($b['path'], $env, $d->syn, $p);
                     if ($tr !== null) $out[] = $tr;
                 }
             }
@@ -2018,6 +2020,9 @@ final class Lower {
                 || ($from instanceof TyAdt && $from->def->kind === 'enum' && $this->fieldless($from->def)),
             $toS instanceof TyChar => $from === Ty::int('u8') || $from instanceof TyChar,
             $toS instanceof TyBool => $from instanceof TyBool,
+            // `&[T; N] as &[T]`: a coercion written as a cast
+            $toS instanceof TyRef => $from instanceof TyRef && ($this->inf->probe(fn() => $this->inf->unify($from, $toS))
+                || ($this->inf->shallow($from->inner) instanceof TyArray && $this->inf->shallow($toS->inner) instanceof TySlice)),
             $toS instanceof TyPtr => $from instanceof TyPtr || $from instanceof TyRef || $from instanceof TyInt || $from instanceof TyFnDef
                 || ($from instanceof TyInfer && $from->int && $this->inf->unify($from, Ty::int('usize'))),
             $toS instanceof TyFnPtr => $from instanceof TyFnDef || $from instanceof TyFnPtr,
@@ -3019,7 +3024,7 @@ final class Lower {
         $lang = $p->trait->syn['lang'] ?? null;
         if (in_array($lang, ['fn_once', 'fn_mut', 'fn'], true) && $p->name === 'Output') {
             if ($self instanceof TyRef) return $this->normalize(Ty::proj($p->trait, $self->inner, $p->args, 'Output'), $inf);
-            if ($self instanceof TyClosure && isset($this->closureSigs[$self->def->id])) return $this->closureSigs[$self->def->id]['ret'];
+            if ($self instanceof TyClosure && isset($this->closureSigs[$self->def->id])) return $this->closureSigTy($self, $this->closureSigs[$self->def->id]['ret']);
             if ($self instanceof TyFnPtr) return $self->ret;
             if ($self instanceof TyFnDef) {
                 $sig = $this->sig($self->def);
@@ -3104,7 +3109,7 @@ final class Lower {
         // Phase 2: the arguments and `Name = T` bindings.
         $full = isset($selfEntry) ? [$selfEntry] : [];
         foreach ($paths as [$path, $env, $node]) {
-            $tr = $this->traitRef($path, $env, $node);
+            $tr = $this->traitRef($path, $env, $node, $p);
             if ($tr !== null) $full[] = $tr;
         }
         return $this->boundsCache[$p->key] = $this->withSupertraits($full, $p);
@@ -3128,7 +3133,7 @@ final class Lower {
             if (($env['params'][$p->name] ?? null) !== $p) continue;
             foreach ($w['bounds'] as $b) {
                 if ($b['k'] !== 'TraitBound' || $b['maybe']) continue;
-                $tr = $this->traitRef($b['path'], $env, $this->fn->syn);
+                $tr = $this->traitRef($b['path'], $env, $this->fn->syn, $p);
                 if ($tr !== null) $out[] = $tr;
             }
         }
@@ -3335,6 +3340,16 @@ final class Lower {
         return null;
     }
 
+    // A closure signature type (in its parent's generic parameters) for the
+    // closure type $c, whose first arguments are those parameters' values.
+    private function closureSigTy(TyClosure $c, Ty $t): Ty {
+        $params = $this->closureInfo[$c->def->id]['params'] ?? [];
+        if (!$params) return $t;
+        $map = [];
+        foreach ($params as $i => $p) if (isset($c->args[$i])) $map[$p->owner . ':' . $p->index] = $c->args[$i];
+        return Ty::subst($t, $map);
+    }
+
     // [param types, return type] of something callable, or null.
     private function callableSig(Ty $t): ?array {
         $t = $this->inf->shallow($t);
@@ -3344,7 +3359,7 @@ final class Lower {
         if ($t instanceof TyFnPtr) return [$t->params, $t->ret];
         if ($t instanceof TyClosure && isset($this->closureSigs[$t->def->id])) {
             $cs = $this->closureSigs[$t->def->id];
-            return [$cs['params'], $cs['ret']];
+            return [array_map(fn($x) => $this->closureSigTy($t, $x), $cs['params']), $this->closureSigTy($t, $cs['ret'])];
         }
         if ($t instanceof TyFnDef) {
             $sig = $this->sig($t->def);
@@ -3412,7 +3427,7 @@ final class Lower {
             $capByRef[] = true;
         }
         $cty = Ty::closure($def, [...$parent, ...$capTys]);
-        $this->closureInfo[$def->id] = ['nparent' => count($parent)];
+        $this->closureInfo[$def->id] = ['nparent' => count($parent), 'params' => $parent];
         // the signature: annotations, else what the callee's bound says, else inferred
         $ptys = [];
         foreach ($e['params'] as $i => $p) {

@@ -140,7 +140,7 @@ final class Backend {
             $align = 1;
             $fields = [];
             foreach ($d->fields as $i => $f) {
-                $fl = $this->layout($this->lower->fieldTy($d, $f, $t->args));
+                $fl = $this->layout($this->ty($this->lower->fieldTy($d, $f, $t->args)));
                 $size = max($size, $fl->size);
                 $align = max($align, $fl->align);
                 $fields[$i] = 0;
@@ -150,7 +150,7 @@ final class Backend {
             return $l;
         }
         if ($d->kind !== 'enum') {
-            return $this->structLayout(array_map(fn($f) => $this->lower->fieldTy($d, $f, $t->args), $d->fields));
+            return $this->structLayout(array_map(fn($f) => $this->ty($this->lower->fieldTy($d, $f, $t->args)), $d->fields));
         }
         $size = 4;
         $align = 4;
@@ -159,7 +159,7 @@ final class Backend {
             $off = 4;
             $fields = [];
             foreach ($v->fields as $i => $f) {
-                $fl = $this->layout($this->lower->fieldTy($d, $f, $t->args));
+                $fl = $this->layout($this->ty($this->lower->fieldTy($d, $f, $t->args)));
                 $off = self::alignUp($off, $fl->align);
                 $fields[$i] = $off;
                 $off += $fl->size;
@@ -263,6 +263,12 @@ final class Backend {
     // Loads a scalar operand into $reg (RAX by default; uses RAX, RCX).
     private function load(array $op, int $reg = Asm::RAX): void {
         $a = $this->a;
+        if ($op[0] === 'deref') {
+            // ['deref', pointer operand, Ty]: the pointer-sized value it points to
+            $this->load($op[1], Asm::RAX);
+            $a->load($reg, Asm::RAX, 0);
+            return;
+        }
         if ($op[0] === 'const') {
             $t = $this->ty($op[1]);
             $v = $op[2];
@@ -428,6 +434,15 @@ final class Backend {
             $a->store(Asm::RDI, 0, Asm::RAX);
             $a->movImm(Asm::RAX, $from->inner->n());
             $a->store(Asm::RDI, 8, Asm::RAX);
+            return;
+        }
+        if (($from instanceof TyRef || $from instanceof TyPtr) && $this->isUnsized($from->inner)
+            && ($to instanceof TyPtr || $to instanceof TyRef) && !$this->isUnsized($to->inner)) {
+            // `*const [T] as *const T`: the data pointer, without the length
+            $this->addr($op[1]);
+            $a->load(Asm::RAX, Asm::RAX, 0);
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX);
             return;
         }
         if (!$this->isScalar($from) && !($from instanceof TyAdt && $from->def->kind === 'enum') && !$from instanceof TyFnDef) {
@@ -660,6 +675,7 @@ final class Backend {
     }
 
     private function opTy(array $op): Ty {
+        if ($op[0] === 'deref') return $op[2];
         return $op[0] === 'const' ? $this->ty($op[1]) : $this->placeTy($op[1]);
     }
 
@@ -673,6 +689,11 @@ final class Backend {
             // calling a value: a closure (its body gets the environment
             // pointer first), a function item, or a function pointer
             $ft = $this->opTy($callee[1])->inner;
+            // F = &mut C: the pointer to F points to a pointer to C
+            while ($ft instanceof TyRef) {
+                $callee = ['dyncall', ['deref', $callee[1], Ty::ptr($ft->inner, true)]];
+                $ft = $ft->inner;
+            }
             if ($ft instanceof TyClosure) {
                 $n = $this->lower->closureInfo[$ft->def->id]['nparent'];
                 $ops = [$callee[1], ...$ops];

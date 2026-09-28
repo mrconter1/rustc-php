@@ -280,18 +280,21 @@ final class Resolver {
             foreach ($m->imports as $imp) $pending[] = [$m, $imp];
         }
         // Imports can depend on each other (`use a::b; use b::c;`): repeat
-        // until a round resolves nothing new.
+        // until a round adds no binding. An import stays in play after it
+        // found something, as the other namespace may only show up later
+        // (core's `mod from_fn` next to `fn from_fn` re-exported below it).
+        $done = [];
         $progress = true;
-        while ($pending && $progress) {
+        while ($progress) {
             $progress = false;
-            $left = [];
-            foreach ($pending as [$m, $imp]) {
-                if ($this->resolveImport($m, $imp)) $progress = true;
-                else $left[] = [$m, $imp];
+            foreach ($pending as $k => [$m, $imp]) {
+                $r = $this->resolveImport($m, $imp);
+                if ($r === 'new') $progress = true;
+                if ($r !== false) $done[$k] = true;
             }
-            $pending = $left;
         }
-        foreach ($pending as [$m, $imp]) {
+        foreach ($pending as $k => [$m, $imp]) {
+            if (isset($done[$k])) continue;
             $this->errors['use in ' . ($m->path() ?: 'crate')][] = "unresolved import `" . implode('::', $imp['path']) . "`";
         }
         if ($this->errors && !$this->collect) {
@@ -299,14 +302,20 @@ final class Resolver {
         }
     }
 
-    private function resolveImport(Def $m, array $imp): bool {
+    // false: nothing found yet; 'new': added a binding; 'known': found, nothing new.
+    private function resolveImport(Def $m, array $imp): string|false {
         $path = $imp['path'];
         if ($imp['glob']) {
             $target = $path ? $this->resolveModulePath($path, $m) : null;
             if ($target === null) return false;
-            if (!empty($imp['prelude'])) { $this->cratePrelude = $target; return true; }
-            if (!in_array($target, $m->globs, true)) $m->globs[] = $target;
-            return true;
+            if (!empty($imp['prelude'])) {
+                if ($this->cratePrelude === $target) return 'known';
+                $this->cratePrelude = $target;
+                return 'new';
+            }
+            if (in_array($target, $m->globs, true)) return 'known';
+            $m->globs[] = $target;
+            return 'new';
         }
         $name = array_pop($path);
         if ($path === []) {
@@ -321,10 +330,11 @@ final class Resolver {
         }
         if ($t === null && $v === null) return false;
         $alias = $imp['alias'];
-        if ($alias === '_') return true;
-        if ($t !== null && !isset($m->types[$alias])) $m->types[$alias] = $t;
-        if ($v !== null && !isset($m->values[$alias])) $m->values[$alias] = $v;
-        return true;
+        if ($alias === '_') return 'known';
+        $new = false;
+        if ($t !== null && !isset($m->types[$alias])) { $m->types[$alias] = $t; $new = true; }
+        if ($v !== null && !isset($m->values[$alias])) { $m->values[$alias] = $v; $new = true; }
+        return $new ? 'new' : 'known';
     }
 
     // A path to something with names inside: a module, an enum, a trait.
