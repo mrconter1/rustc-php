@@ -853,6 +853,37 @@ final class Backend {
             case 'saturating_add': case 'saturating_sub':
                 $this->saturating($name === 'saturating_add', $ops, $dest);
                 return;
+            case 'offset':
+            case 'arith_offset':
+                // (ptr, count) -> ptr + count * size_of::<pointee>()
+                $pt = $targs[0] ?? $this->opTy($ops[0]);
+                $size = $pt instanceof TyPtr || $pt instanceof TyRef ? $this->layout($pt->inner)->size : 1;
+                $this->load($ops[1]);
+                $a->imulImm(Asm::RAX, Asm::RAX, $size);
+                $a->push(Asm::RAX);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->pop(Asm::RCX);
+                $a->pop(Asm::RCX);
+                $a->add(Asm::RAX, Asm::RCX);
+                $this->storeResult($dest);
+                return;
+            case 'ptr_offset_from':
+            case 'ptr_offset_from_unsigned':
+                // (a, b) -> (a - b) / size_of::<T>()
+                $size = max(1, $this->layout($targs[0])->size);
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->pop(Asm::RCX);
+                $a->pop(Asm::RCX);
+                $a->sub(Asm::RAX, Asm::RCX);
+                $a->movImm(Asm::RCX, $size);
+                $a->cqo();
+                $a->idiv(Asm::RCX);
+                $this->storeResult($dest);
+                return;
             case 'format_args':
                 // only consumed by core's panic functions, which are replaced
                 // by our panic (see call()); nothing to build yet

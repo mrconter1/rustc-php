@@ -1,4 +1,6 @@
 [
+    "cmp_mem",
+    "int_methods",
     "option_map",
     "option_result",
     "range_loop"

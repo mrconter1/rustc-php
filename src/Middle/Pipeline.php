@@ -7,6 +7,7 @@ require_once __DIR__ . '/../Elf.php';
 require_once __DIR__ . '/Resolver.php';
 require_once __DIR__ . '/Lower.php';
 require_once __DIR__ . '/Backend.php';
+require_once __DIR__ . '/Derive.php';
 
 // The new pipeline: the full-grammar front end, macro expansion, name
 // resolution, type inference building MIR, and code generation from MIR.
@@ -77,6 +78,10 @@ final class Pipeline {
             $prelude = (new SynParser($preludeTokens))->parseFile();
             self::annotate($prelude, $preludeTokens);
         }
+        // derives expand to impls when the traits exist: compiling against the
+        // real core, or core itself (a no_core crate with the lang items)
+        $isCore = self::hasInnerAttr($crate, $tokens, 'no_core') && str_contains($input, 'core/src/lib.rs');
+        if ($core || $isCore) Derive::expand($crate, $tokens);
         $r = new Resolver($crate, $prelude, $collect);
         return [$r, new Lower($r, $tokens, $preludeTokens)];
     }
@@ -124,6 +129,7 @@ final class Pipeline {
         }
         $tree = (new SynParser($tokens))->parseFile();
         self::annotate($tree, $tokens);
+        Derive::expand($tree, $tokens);
         return [$tokens, $tree];
     }
 

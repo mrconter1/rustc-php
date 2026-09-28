@@ -688,6 +688,8 @@ final class Lower {
     public function reveal(Ty $t): Ty {
         if (!str_contains($t->key, 'impl#')) return $t;
         if ($t instanceof TyOpaque) {
+            // the defining body may not be lowered yet (core's, on demand)
+            if (!isset($this->opaqueConcrete[$t->fn->id][$t->k]) && ($t->fn->syn['body'] ?? null) !== null) $this->ensureBody($t->fn);
             $c = $this->opaqueConcrete[$t->fn->id][$t->k] ?? throw new RustError("the concrete type of `impl Trait` in `{$t->fn->name}` is unknown");
             return $this->reveal(Ty::subst($c, $this->argMap($t->fn, $t->args)));
         }
@@ -1795,7 +1797,10 @@ final class Lower {
                 return $this->binOp($op, $this->use($pa), $this->use($pb), $sa->inner, $sb->inner, $e);
             }
         }
-        if (!$this->isPrimOperand($sa) && !($sa instanceof TyInfer) && !($sa instanceof TyPtr && $cmp)
+        $sb0 = $this->inf->shallow($bt);
+        // `x + &y` (i32 + &i32): core's forwarding impls, through the trait
+        $mixed = $this->isPrimOperand($sa) && $sb0 instanceof TyRef && !$cmp;
+        if (($mixed || (!$this->isPrimOperand($sa) && !($sa instanceof TyInfer))) && !($sa instanceof TyPtr && $cmp)
             && !($sa instanceof TyTuple && $sa->isUnit() && $cmp)
             && !($sa instanceof TyRef && $this->inf->shallow($sa->inner) instanceof TyStr && $cmp)) {
             $via = $this->operatorCall($op, $a, $b, $at, $bt, $e);
@@ -1939,7 +1944,8 @@ final class Lower {
         $shift = $bin === '<<' || $bin === '>>';
         $b = $this->operandOf($this->expr($e['rhs'], $shift ? null : $pt));
         $spt = $this->inf->shallow($pt);
-        if (!$this->isPrimOperand($spt) && !$spt instanceof TyInfer) {
+        $rhsRef = $this->inf->shallow($this->opTy($b)) instanceof TyRef; // `total += &x`
+        if ((!$this->isPrimOperand($spt) && !$spt instanceof TyInfer) || ($rhsRef && $this->r->langItems !== [])) {
             [$lang, $method] = self::OP_TRAITS[$bin];
             $trait = $this->r->langItems[$lang . '_assign'] ?? null;
             $fn = $trait?->assoc[$method . '_assign'] ?? null;
@@ -2427,6 +2433,8 @@ final class Lower {
     // [name, local, rvalue]. $mode is the default binding mode: move, ref, mut.
     private function matchPattern(array $pat, Place $p, Ty $ty, int $fail, string $mode): array {
         $t = $this->inf->shallow($ty);
+        // a projection whose impl is known by now (`<Zip<..> as Iterator>::Item`)
+        if ($t instanceof TyProj) $t = $this->inf->shallow($this->normalizeDeep($t, $this->inf));
         switch ($pat['k']) {
             case 'WildPat':
             case 'RestPat':
@@ -2789,6 +2797,11 @@ final class Lower {
     private function methodCall(array $e, ?Ty $expect): array {
         $recv = $this->placeOrTemp($e['recv'], null);
         $rt = $this->inf->shallow($this->body->placeTy($recv));
+        // a method on an unsuffixed integer literal (`3.cmp(&5)`): i32
+        if ($rt instanceof TyInfer && $rt->int) {
+            $this->inf->unify($rt, Ty::int('i32'));
+            $rt = Ty::int('i32');
+        }
         if ($rt instanceof TyInfer) throw $this->err('type annotations needed', $e);
         $p = $recv;
         $t = $rt;
@@ -2829,6 +2842,8 @@ final class Lower {
             throw $this->err("no method named `{$e['name']}` found for `" . $this->inf->deep($rt) . "` in the current scope", $e);
         }
         [$fn, $implArgs, $self] = $found;
+        if (getenv('DBG')) fwrite(STDERR, "method {$e['name']} on $rt -> " . $fn->path() . " ({$fn->parent->kind}) adj=$adj
+");
         $fnArgs = [];
         foreach ($e['targs'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
         $fnArgs = $this->fillArgs($this->ownParams($fn), $fnArgs, $e);
@@ -3210,6 +3225,9 @@ final class Lower {
             $map = [];
             foreach ($this->ownParams($im) as $i => $p) $map[$p->owner . ':' . $p->index] = $implArgs[$i];
             $self = Ty::subst($this->implSelf[$im->id], $map);
+            // `!` unifies with anything (a diverging expression fits any
+            // type), but `impl Tr for !` is only for `!`
+            if (($self instanceof TyNever) !== ($inf->shallow($t) instanceof TyNever)) continue;
             $itArgs = array_map(fn($a) => Ty::subst($a, $map), $this->implTrait[$im->id][1]);
             $ok = $inf->probe(function () use ($inf, $self, $t, $itArgs, $targs, $im, $implArgs, $map) {
                 if (!$inf->unify($self, $t)) return false;

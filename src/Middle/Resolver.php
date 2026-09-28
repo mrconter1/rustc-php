@@ -392,7 +392,11 @@ final class Resolver {
             $r = $this->lookupIn($this->cratePrelude, $name, $ns);
             if ($r !== null) return $r;
         }
-        if ($this->prelude !== null && $scope->module() !== $this->prelude) {
+        // our own prelude.rs is a flat list of names; a real core names its
+        // prelude with #[prelude_import] and is otherwise reached by `core::`
+        // (its root items are not in scope: in core's `mod u64`, `u64::MAX`
+        // is the primitive's const, not the module's)
+        if ($this->prelude !== null && $this->cratePrelude === null && $scope->module() !== $this->prelude) {
             $r = $this->lookupIn($this->prelude, $name, $ns);
             if ($r !== null) return $r;
         }
