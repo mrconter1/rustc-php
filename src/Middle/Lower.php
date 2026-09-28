@@ -21,6 +21,7 @@ final class Lower {
     private array $traitImpls = []; // trait def id => [impl Def]
     private array $traitsByMethod = []; // method name => [trait Def]
     private array $traitsByAssocType = []; // associated type name => [trait Def]
+    private array $traitsByConst = [];  // associated const name => [trait Def]
 
     // per body
     private Body $body;
@@ -48,6 +49,7 @@ final class Lower {
             foreach ($d->assoc as $name => $a) {
                 if ($a->kind === 'fn') $this->traitsByMethod[$name][] = $d;
                 if ($a->kind === 'type') $this->traitsByAssocType[$name][] = $d;
+                if ($a->kind === 'const') $this->traitsByConst[$name][] = $d;
             }
         }
         foreach ($r->impls as $im) {
@@ -1415,6 +1417,18 @@ final class Lower {
             foreach ($seg['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
             $fnArgs = $this->fillArgs($this->ownParams($item), $fnArgs, $node);
             return [$item, [...$prefix, ...$fnArgs], $self];
+        }
+        // an associated const of a trait: through the bounds of a parameter,
+        // or an impl (a blanket `impl<T> Tr for T` included) for a type;
+        // the impl's value, else the trait's default (resolved per type later)
+        $bounds = ($ty instanceof TyParam || $ty instanceof TyProj || $ty instanceof TyOpaque || $ty instanceof TyDyn) ? $this->boundsOfAny($ty) : [];
+        foreach ($bounds as [$tr, $targs]) {
+            $c = $tr->assoc[$name] ?? null;
+            if ($c !== null && $c->kind === 'const') return [$c, [$ty, ...$targs], $ty];
+        }
+        foreach ($this->traitsByConst[$name] ?? [] as $tr) {
+            $targs = array_map(fn() => $this->inf->fresh(), $this->ownParams($tr));
+            if ($this->selectImpl($tr, $ty, $targs, $this->inf) !== null) return [$tr->assoc[$name], [$ty, ...$targs], $ty];
         }
         throw $this->err("no function or associated item named `$name` found for `" . $this->inf->deep($ty) . "`", $node);
     }
