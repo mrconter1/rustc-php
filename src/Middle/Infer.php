@@ -58,7 +58,10 @@ final class Infer {
             if ($b instanceof TyInfer) return $this->bind($b, $a);
             return false;
         }
-        // `!` (a diverging expression) fits any expected type.
+        // a variable unified with `!` is `!` (`RET` of a function that never
+        // returns); otherwise `!` (a diverging expression) fits any type
+        if ($a instanceof TyInfer && $b instanceof TyNever && !$a->int) return $this->bind($a, $b);
+        if ($b instanceof TyInfer && $a instanceof TyNever && !$b->int) return $this->bind($b, $a);
         if ($a instanceof TyNever || $b instanceof TyNever) return true;
         if ($a instanceof TyInfer) return $this->bind($a, $b);
         if ($b instanceof TyInfer) return $this->bind($b, $a);

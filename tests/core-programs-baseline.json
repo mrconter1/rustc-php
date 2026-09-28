@@ -1,4 +1,5 @@
 [
+    "arrays_slices",
     "chars",
     "cmp_mem",
     "int_methods",
