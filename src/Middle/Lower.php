@@ -43,30 +43,37 @@ final class Lower {
             foreach ($d->assoc as $name => $a) if ($a->kind === 'fn') $this->traitsByMethod[$name][] = $d;
         }
         foreach ($r->impls as $im) {
-            $env = $this->envFor($im);
-            $self = $this->lowerTy($im->syn['self'], $env);
-            $this->implSelf[$im->id] = $self;
-            if ($im->syn['trait'] === null) {
-                $this->inherent[$this->headKey($self)][] = $im;
-                continue;
+            try {
+                $env = $this->envFor($im);
+                $self = $this->lowerTy($im->syn['self'], $env);
+                $this->implSelf[$im->id] = $self;
+                if ($im->syn['trait'] === null) {
+                    $this->inherent[$this->headKey($self)][] = $im;
+                    continue;
+                }
+                $tr = $this->traitRef($im->syn['trait']['path'] ?? null, $env, $im->syn);
+                if ($tr === null) continue; // a std trait the prelude does not have yet
+                $this->implTrait[$im->id] = $tr;
+                $this->traitImpls[$tr[0]->id][] = $im;
+            } catch (RustError $e) {
+                $this->itemErrors['impl at line ' . ($im->syn['l'] ?? '?')] = $e->getMessage();
             }
-            $tr = $this->traitRef($im->syn['trait']['path'] ?? null, $env, $im->syn);
-            if ($tr === null) continue; // a std trait the prelude does not have yet
-            $this->implTrait[$im->id] = $tr;
-            $this->traitImpls[$tr[0]->id][] = $im;
         }
         foreach ($this->implTrait as $implId => [$trait]) {
             $im = $r->all[$implId];
             foreach ($trait->assoc as $name => $item) {
                 if ($item->kind === 'fn' && $item->syn['body'] === null && !isset($im->assoc[$name])) {
-                    throw $this->err("not all trait items implemented, missing: `$name` in the impl of `{$trait->name}` for `{$this->implSelf[$implId]}`", $im->syn);
+                    $this->itemErrors["impl {$trait->name} for {$this->implSelf[$implId]}"] = "not all trait items implemented, missing: `$name`";
                 }
             }
             foreach ($im->assoc as $name => $item) {
-                if (!isset($trait->assoc[$name])) throw $this->err("method `$name` is not a member of trait `{$trait->name}`", $im->syn);
+                if (!isset($trait->assoc[$name])) $this->itemErrors["impl {$trait->name} for {$this->implSelf[$implId]}"] = "method `$name` is not a member of trait `{$trait->name}`";
             }
         }
     }
+
+    // Errors in items outside function bodies (impl headers, ...).
+    public array $itemErrors = [];
 
     // A trait path (`Greet`, `Into<u8>`) to [trait Def, [Ty args]], or null
     // when it names nothing this compiler knows.
@@ -87,13 +94,65 @@ final class Lower {
 
     // ---- entry -----------------------------------------------------------------------
 
-    public function lowerAll(): void {
+    public int $checked = 0;   // function bodies lowered
+
+    // Lowers every function body. With $errors given, an error in one body is
+    // recorded there (path => message) and the rest go on; otherwise the
+    // first error is thrown.
+    public int $itemsChecked = 0;
+
+    // Checks what is outside function bodies: every struct, enum and union
+    // field type, every function signature (bodiless trait methods too),
+    // type aliases, and the types of consts and statics.
+    private function checkItems(array &$errors): void {
+        foreach ($this->r->all as $d) {
+            try {
+                switch ($d->kind) {
+                    case 'struct': case 'union':
+                        foreach ($d->fields as $f) $this->fieldTy($d, $f, $this->ownParams($d));
+                        break;
+                    case 'variant':
+                        foreach ($d->fields as $f) $this->fieldTy($d->parent, $f, $this->ownParams($d->parent));
+                        break;
+                    case 'fn':
+                        $this->sig($d);
+                        break;
+                    case 'type':
+                        if ($d->syn['type'] !== null) $this->lowerTy($d->syn['type'], $this->envFor($d));
+                        break;
+                    case 'const': case 'static':
+                        if ($d->syn['type'] !== null) $this->lowerTy($d->syn['type'], $this->envFor($d));
+                        break;
+                    default:
+                        continue 2;
+                }
+                $this->itemsChecked++;
+            } catch (RustError $e) {
+                $errors[($d->path() ?: $d->name) . ' (item)'] = $e->getMessage();
+            }
+        }
+    }
+
+    public function lowerAll(?array &$errors = null): void {
+        if ($this->itemErrors) {
+            if ($errors === null) throw new RustError(reset($this->itemErrors));
+            $errors += $this->itemErrors;
+        }
+        if ($errors !== null) $this->checkItems($errors);
         foreach ($this->r->all as $d) {
             if ($d->kind === 'fn' && $d->syn['body'] !== null) {
-                $this->closureBodies = [];
-                $this->bodies[$d->id] = $this->lowerFn($d);
-                (new MoveCheck($this->bodies[$d->id], $d->name))->check();
-                foreach ($this->closureBodies as $cb) (new MoveCheck($cb, $d->name . '::{closure}'))->check();
+                try {
+                    $this->closureBodies = [];
+                    $this->pendingChecks = [];
+                    $this->bodies[$d->id] = $this->lowerFn($d);
+                    (new MoveCheck($this->bodies[$d->id], $d->name))->check();
+                    foreach ($this->closureBodies as $cb) (new MoveCheck($cb, $d->name . '::{closure}'))->check();
+                    $this->checked++;
+                } catch (RustError $ex) {
+                    if ($errors === null) throw $ex;
+                    unset($this->bodies[$d->id]);
+                    $errors[$d->path() ?: $d->name] = $ex->getMessage();
+                }
             }
         }
     }
@@ -126,10 +185,11 @@ final class Lower {
         foreach ($chain as $x) {
             foreach ($x->syn['generics'] ?? [] as $i => $g) {
                 if ($g['k'] === 'TypeParam') $params[$g['name']] = Ty::param($g['name'], $i, $x->id);
+                if ($g['k'] === 'ConstParam') $consts[$g['name']] = [Ty::param($g['name'], $i, $x->id), $g['type']];
             }
         }
         // names in a signature resolve where the item is declared
-        $env = ['params' => $params, 'self' => null, 'infer' => null, 'scope' => $d->scope()];
+        $env = ['params' => $params, 'consts' => $consts ?? [], 'self' => null, 'infer' => null, 'scope' => $d->scope()];
         foreach ($chain as $x) {
             if ($x->kind === 'impl') $env['self'] = $this->implSelf[$x->id] ?? $this->lowerTy($x->syn['self'], $env);
             if ($x->kind === 'trait') $env['self'] = $this->selfParam($x);
@@ -141,7 +201,7 @@ final class Lower {
     private function ownParams(Def $d): array {
         $out = [];
         foreach ($d->syn['generics'] ?? [] as $i => $g) {
-            if ($g['k'] === 'TypeParam') $out[] = Ty::param($g['name'], $i, $d->id);
+            if ($g['k'] === 'TypeParam' || $g['k'] === 'ConstParam') $out[] = Ty::param($g['name'], $i, $d->id);
         }
         return $out;
     }
@@ -186,7 +246,7 @@ final class Lower {
             case 'RefType': return Ty::ref($this->lowerTy($t['type'], $env), $t['mut']);
             case 'PtrType': return Ty::ptr($this->lowerTy($t['type'], $env), $t['mut']);
             case 'SliceType': return Ty::slice($this->lowerTy($t['elem'], $env));
-            case 'ArrayType': return Ty::array($this->lowerTy($t['elem'], $env), $this->constUsize($t['len'], $env));
+            case 'ArrayType': return Ty::array($this->lowerTy($t['elem'], $env), $this->arrayLen($t['len'], $env));
             case 'InferType':
                 if ($env['infer'] === null) throw $this->err('the placeholder `_` is not allowed within types on item signatures', $t);
                 return $env['infer']->fresh();
@@ -206,6 +266,7 @@ final class Lower {
             $name = $segs[0]['name'];
             if ($name === 'Self' && $env['self'] !== null) return $env['self'];
             if (isset($env['params'][$name])) return $env['params'][$name];
+            if (isset($env['consts'][$name])) return $env['consts'][$name][0]; // `Simd<T, N>`
         }
         $scope = $env['scope'] ?? $this->scopeDef ?? $this->r->root;
         $res = $this->r->resolvePath(array_map(fn($s) => $s['name'], $segs), 'types', $scope);
@@ -213,6 +274,7 @@ final class Lower {
             if (count($segs) === 1 && !isset($segs[0]['args'])) {
                 $n = $segs[0]['name'];
                 if (in_array($n, Ty::INT_NAMES, true)) return Ty::int($n);
+                if (in_array($n, Ty::FLOAT_NAMES, true)) return Ty::float($n);
                 if ($n === 'bool') return Ty::bool();
                 if ($n === 'char') return Ty::char();
                 if ($n === 'str') return Ty::str();
@@ -242,6 +304,20 @@ final class Lower {
                 return Ty::subst($ty, $map);
         }
         throw $this->err("expected type, found {$d->kind} `{$d->name}`", $node);
+    }
+
+    // An array length in a type: a constant, or a const generic parameter.
+    private function arrayLen(array $e, array $env): Ty {
+        while ($e['k'] === 'Paren' || ($e['k'] === 'Block' && count($e['stmts']) === 1 && $e['stmts'][0]['k'] === 'ExprStmt')) {
+            $e = $e['k'] === 'Paren' ? $e['expr'] : $e['stmts'][0]['expr'];
+        }
+        if ($e['k'] === 'PathExpr' && count($e['path']['segs'] ?? []) === 1) {
+            $name = $e['path']['segs'][0]['name'];
+            $consts = $env['consts'] ?? ($this->env['consts'] ?? []);
+            if (isset($consts[$name])) return $consts[$name][0];
+        }
+        if ($e['k'] === 'PathExpr' && ($e['path']['segs'][0]['name'] ?? null) === '_' && $env['infer'] !== null) return $env['infer']->fresh();
+        return Ty::const($this->constUsize($e, $env));
     }
 
     // An array length: a literal or a const.
@@ -287,7 +363,7 @@ final class Lower {
     private function headKey(Ty $t): string {
         return match (true) {
             $t instanceof TyAdt => 'adt' . $t->def->id,
-            $t instanceof TyInt, $t instanceof TyBool, $t instanceof TyChar, $t instanceof TyStr => $t->key,
+            $t instanceof TyInt, $t instanceof TyFloat, $t instanceof TyBool, $t instanceof TyChar, $t instanceof TyStr => $t->key,
             $t instanceof TyRef => 'ref',
             $t instanceof TySlice => 'slice',
             $t instanceof TyArray => 'array',
@@ -434,7 +510,7 @@ final class Lower {
 
     public function isCopy(Ty $t): bool {
         $t = $this->inf->shallow($t);
-        if ($t instanceof TyInt || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyNever
+        if ($t instanceof TyInt || $t instanceof TyFloat || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyNever
             || $t instanceof TyPtr || $t instanceof TyFnDef || $t instanceof TyFnPtr || $t instanceof TyInfer) return true;
         if ($t instanceof TyRef) return !$t->mut;
         if ($t instanceof TyTuple) { foreach ($t->elems as $e) if (!$this->isCopy($e)) return false; return true; }
@@ -724,6 +800,10 @@ final class Lower {
             case 'FALSE': return ['const', Ty::bool(), false];
             case 'CHAR_LIT': return ['const', Ty::char(), self::codePoint($e['value'])];
             case 'STR_LIT': return ['const', Ty::ref(Ty::str()), $e['value']];
+            case 'FLOAT_LIT':
+                $w = $expect !== null ? $this->inf->shallow($expect) : null;
+                $ty = $e['suffix'] ? Ty::float($e['suffix']) : ($w instanceof TyFloat ? $w : Ty::float('f64'));
+                return ['const', $ty, (float)$e['value']];
             case 'INT_LIT':
                 $v = $e['value'];
                 if (is_string($v)) $v = self::bigInt($v);
@@ -790,6 +870,8 @@ final class Lower {
         if ($e['path']['k'] === 'Path' && count($segs) === 1 && !$e['path']['global'] && !isset($segs[0]['args'])) {
             $l = $this->localPlace($segs[0]['name']);
             if ($l !== null) return $this->use($l);
+            $c = $this->env['consts'][$segs[0]['name']] ?? null;
+            if ($c !== null) return ['const', $this->lowerTy($c[1], $this->env), $c[0]];
         }
         $v = $this->valuePath($e['path'], $e);
         return $v;
@@ -935,9 +1017,10 @@ final class Lower {
 
     // ---- aggregates ---------------------------------------------------------------------------
 
+    private array $fieldEnv = [];
+
     public function fieldTy(Def $adt, array $field, array $args): Ty {
-        $env = ['params' => [], 'self' => null, 'infer' => null, 'scope' => $adt->scope()];
-        foreach ($this->ownParams($adt) as $p) $env['params'][$p->name] = $p;
+        $env = $this->fieldEnv[$adt->id] ??= $this->envFor($adt);
         $t = $this->lowerTy($field['type'], $env);
         $map = [];
         foreach ($this->ownParams($adt) as $i => $p) $map[$p->owner . ':' . $p->index] = $args[$i];
@@ -964,6 +1047,22 @@ final class Lower {
         if ($expect !== null) $this->inf->probe(fn() => $this->inf->unify($expect, $ty));
         $given = [];
         foreach ($e['fields'] as $f) $given[$f['name']] = $f;
+        if ($adt->kind === 'union') {
+            if (count($given) !== 1) throw $this->err('union expressions should have exactly one field', $e);
+            foreach ($d->fields as $i => $field) {
+                if (!isset($given[$field['name']])) continue;
+                $f = $given[$field['name']];
+                $fty = $this->fieldTy($adt, $field, $args);
+                $val = $f['value'] ?? ['k' => 'PathExpr', 'path' => ['k' => 'Path', 'global' => false, 'segs' => [['name' => $f['name']]]], 'l' => $e['l']];
+                $op = $this->expr($val, $fty);
+                $t = $this->temp($fty);
+                $this->coerceInto($t, $op, $fty, $val);
+                $res = $this->temp($ty);
+                $this->assign($res, ['agg', ['union', $ty, $i], [$this->use($t)]]);
+                return $this->use($res);
+            }
+            throw $this->err("union `{$adt->name}` has no field named `" . array_key_first($given) . "`", $e);
+        }
         $ops = [];
         foreach ($d->fields as $i => $field) {
             $fty = $this->fieldTy($adt, $field, $args);
@@ -1716,6 +1815,11 @@ final class Lower {
         if ($callee['k'] === 'PathExpr') {
             $segs = $callee['path']['segs'] ?? [];
             $isLocal = count($segs) === 1 && $this->lookupLocal($segs[0]['name']) !== null;
+            // `Self(..)` in an impl of a tuple struct
+            if (!$isLocal && count($segs) === 1 && $segs[0]['name'] === 'Self' && $this->env['self'] instanceof TyAdt
+                && $this->env['self']->def->shape === 'tuple') {
+                return $this->tupleCtor($this->env['self']->def, $this->env['self']->args, $e, $expect);
+            }
             if (!$isLocal) {
                 [$d, $args] = $this->resolveValue($callee['path'], $callee);
                 if (($d->kind === 'struct' || $d->kind === 'variant') && $d->shape === 'tuple') {
@@ -1810,9 +1914,6 @@ final class Lower {
     }
 
     private function callFn(Def $d, array $args, array $argExprs, array $e, ?Ty $expect, ?array $selfOp = null): array {
-        if ($d->syn['body'] === null && $d->parent?->kind !== 'trait' && !$this->isIntrinsic($d)) {
-            throw $this->err("The function `{$d->name}` has no body", $e);
-        }
         $sig = $this->sig($d);
         $map = $this->argMap($d, $args);
         $ptys = array_map(fn($t) => Ty::subst($t, $map), $sig['params']);
@@ -1843,7 +1944,8 @@ final class Lower {
 
     // Functions of the prelude declared `extern "rust-intrinsic"`.
     private function isIntrinsic(Def $d): bool {
-        return $d->syn['body'] === null && $d->parent?->kind === 'mod' && $d->parent === $this->r->prelude;
+        if ($d->syn['body'] !== null || $d->parent?->kind === 'trait') return false;
+        return $d->parent === $this->r->prelude || in_array('rustc_intrinsic', $d->syn['attr_names'] ?? [], true);
     }
 
     private function methodCall(array $e, ?Ty $expect): array {

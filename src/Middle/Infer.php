@@ -41,7 +41,7 @@ final class Infer {
             case $a instanceof TyPtr:
                 return $a->mut === $b->mut && $this->unify($a->inner, $b->inner);
             case $a instanceof TyArray:
-                return $a->len === $b->len && $this->unify($a->elem, $b->elem);
+                return $this->unify($a->len, $b->len) && $this->unify($a->elem, $b->elem);
             case $a instanceof TySlice:
                 return $this->unify($a->elem, $b->elem);
             case $a instanceof TyTuple:

@@ -89,12 +89,13 @@ final class Backend {
         $l = match (true) {
             $t instanceof TyInt => $t->bits > 64 ? throw new RustError("`{$t->name}` is not supported by the new pipeline yet") : new Layout(intdiv($t->bits, 8), intdiv($t->bits, 8)),
             $t instanceof TyBool => new Layout(1, 1),
+            $t instanceof TyFloat => new Layout(intdiv($t->bits, 8), intdiv($t->bits, 8)),
             $t instanceof TyChar => new Layout(4, 4),
             $t instanceof TyNever, $t instanceof TyFnDef => new Layout(0, 1),
             $t instanceof TyRef, $t instanceof TyPtr => $this->isUnsized($t->inner) ? new Layout(16, 8) : new Layout(8, 8),
             $t instanceof TyFnPtr => new Layout(8, 8),
             $t instanceof TyTuple => $this->structLayout($t->elems),
-            $t instanceof TyArray => ($el = $this->layout($t->elem)) ? new Layout($el->size * $t->len, $el->align) : null,
+            $t instanceof TyArray => ($el = $this->layout($t->elem)) ? new Layout($el->size * $t->n(), $el->align) : null,
             $t instanceof TyAdt => $this->adtLayout($t),
             $t instanceof TyClosure => $this->structLayout(array_slice($t->args, $this->lower->closureInfo[$t->def->id]['nparent'])),
             default => throw $this->ice("no layout for `$t`"),
@@ -126,6 +127,21 @@ final class Backend {
     // fields laid out after it.
     private function adtLayout(TyAdt $t): Layout {
         $d = $t->def;
+        if ($d->kind === 'union') {
+            // every field at offset 0
+            $size = 0;
+            $align = 1;
+            $fields = [];
+            foreach ($d->fields as $i => $f) {
+                $fl = $this->layout($this->lower->fieldTy($d, $f, $t->args));
+                $size = max($size, $fl->size);
+                $align = max($align, $fl->align);
+                $fields[$i] = 0;
+            }
+            $l = new Layout(self::alignUp($size, $align), $align);
+            $l->fields = $fields;
+            return $l;
+        }
         if ($d->kind !== 'enum') {
             return $this->structLayout(array_map(fn($f) => $this->lower->fieldTy($d, $f, $t->args), $d->fields));
         }
@@ -243,6 +259,7 @@ final class Backend {
             $t = $this->ty($op[1]);
             $v = $op[2];
             if ($t instanceof TyRef && $t->inner instanceof TyStr) throw $this->ice('a &str constant loaded as a scalar');
+            if ($v instanceof Ty) $v = $this->ty($v)->value; // a const generic parameter
             $a->movImm($reg, is_bool($v) ? (int)$v : (int)$v);
             return;
         }
@@ -343,7 +360,7 @@ final class Backend {
 
     private function len(Place $p): void {
         $t = $this->placeTy($p);
-        if ($t instanceof TyArray) { $this->a->movImm(Asm::RAX, $t->len); return; }
+        if ($t instanceof TyArray) { $this->a->movImm(Asm::RAX, $t->n()); return; }
         $this->fatLen($p);
     }
 
@@ -372,6 +389,10 @@ final class Backend {
                     $a->store(Asm::RDI, 0, Asm::RAX, 4);
                 }
                 break;
+            case 'union':
+                $tys = [$this->lower->fieldTy($t->def, $t->def->fields[$kind[2]], $t->args)];
+                $offs = [0];
+                break;
             case 'closure':
                 $tys = array_slice($t->args, $this->lower->closureInfo[$t->def->id]['nparent']);
                 $offs = $lay->fields;
@@ -397,7 +418,7 @@ final class Backend {
             $this->load($op);
             $a->load(Asm::RDI, Asm::RSP, 0);
             $a->store(Asm::RDI, 0, Asm::RAX);
-            $a->movImm(Asm::RAX, $from->inner->len);
+            $a->movImm(Asm::RAX, $from->inner->n());
             $a->store(Asm::RDI, 8, Asm::RAX);
             return;
         }

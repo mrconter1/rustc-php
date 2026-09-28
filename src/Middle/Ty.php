@@ -53,6 +53,12 @@ abstract class Ty {
         return self::intern(new TyInt($name));
     }
 
+    public const FLOAT_NAMES = ['f16', 'f32', 'f64', 'f128'];
+
+    public static function float(string $name): TyFloat {
+        return self::intern(new TyFloat($name));
+    }
+
     public static function bool(): TyBool { return self::intern(new TyBool()); }
     public static function char(): TyChar { return self::intern(new TyChar()); }
     public static function str(): TyStr { return self::intern(new TyStr()); }
@@ -71,8 +77,12 @@ abstract class Ty {
         return self::intern(new TyPtr($inner, $mut));
     }
 
-    public static function array(Ty $elem, int $len): TyArray {
-        return self::intern(new TyArray($elem, $len));
+    public static function array(Ty $elem, int|Ty $len): TyArray {
+        return self::intern(new TyArray($elem, is_int($len) ? self::const($len) : $len));
+    }
+
+    public static function const(int $value): TyConst {
+        return self::intern(new TyConst($value));
     }
 
     public static function slice(Ty $elem): TySlice {
@@ -120,6 +130,17 @@ final class TyInt extends Ty {
         $this->key = $name;
         $this->signed = $name[0] === 'i';
         $this->bits = str_ends_with($name, 'size') ? 64 : (int)substr($name, 1);
+    }
+
+    public function display(): string { return $this->name; }
+}
+
+final class TyFloat extends Ty {
+    public readonly int $bits;
+
+    public function __construct(public readonly string $name) {
+        $this->key = $name;
+        $this->bits = (int)substr($name, 1);
     }
 
     public function display(): string { return $this->name; }
@@ -180,14 +201,32 @@ final class TyPtr extends Ty {
     public function map(callable $f): Ty { return Ty::ptr($f($this->inner), $this->mut); }
 }
 
+// The length is a type too: a TyConst, or a const generic parameter (a
+// TyParam) or inference variable, so substitution and unification treat it
+// like any other generic argument.
 final class TyArray extends Ty {
-    public function __construct(public readonly Ty $elem, public readonly int $len) {
-        $this->key = '[' . $elem->key . ';' . $len . ']';
+    public function __construct(public readonly Ty $elem, public readonly Ty $len) {
+        $this->key = '[' . $elem->key . ';' . $len->key . ']';
     }
 
-    public function display(): string { return '[' . $this->elem->display() . '; ' . $this->len . ']'; }
-    public function children(): array { return [$this->elem]; }
-    public function map(callable $f): Ty { return Ty::array($f($this->elem), $this->len); }
+    public function display(): string { return '[' . $this->elem->display() . '; ' . $this->len->display() . ']'; }
+    public function children(): array { return [$this->elem, $this->len]; }
+    public function map(callable $f): Ty { return Ty::array($f($this->elem), $f($this->len)); }
+
+    // The length, once it is a known constant.
+    public function n(): int {
+        if (!$this->len instanceof TyConst) throw new RuntimeException("Internal compiler error: array length `{$this->len->display()}` is not known");
+        return $this->len->value;
+    }
+}
+
+// A constant used as a generic argument (an array length).
+final class TyConst extends Ty {
+    public function __construct(public readonly int $value) {
+        $this->key = '#' . $value;
+    }
+
+    public function display(): string { return (string)$this->value; }
 }
 
 final class TySlice extends Ty {

@@ -19,6 +19,34 @@ require_once __DIR__ . '/Backend.php';
 // old one.
 final class Pipeline {
     public static function compile(string $input, string $output, bool $dumpMir = false): void {
+        [$r, $lower] = self::front($input);
+        $lower->lowerAll();
+        $main = $lower->main();
+        if ($dumpMir) {
+            foreach ($lower->bodies as $b) {
+                if ($r->prelude === null || $b->def->module() !== $r->prelude) fwrite(STDERR, $b->dump() . "\n");
+            }
+        }
+        $code = (new Backend($lower))->compile($main, Elf::LOAD_ADDR + Elf::CODE_OFFSET);
+        (new Elf($code))->write($output);
+    }
+
+    // Checks a library crate: resolves it and type-checks and lowers every
+    // function body, collecting the errors instead of stopping at the first.
+    // Returns ['errors' => [path => message], 'bodies' => n, 'defs' => n].
+    public static function check(string $input): array {
+        $errors = [];
+        try {
+            [$r, $lower] = self::front($input);
+        } catch (RustError | ResolveError $e) {
+            return ['errors' => ['(crate)' => $e->getMessage()], 'bodies' => 0, 'defs' => 0];
+        }
+        $lower->lowerAll($errors);
+        return ['errors' => $errors, 'bodies' => $lower->checked, 'items' => $lower->itemsChecked, 'defs' => count($r->all)];
+    }
+
+    // Everything up to lowering: [Resolver, Lower].
+    private static function front(string $input): array {
         $x = new CrateExpander();
         $x->load($input);
         if ($x->load_errors) throw new RustError($x->load_errors[0]);
@@ -32,25 +60,27 @@ final class Pipeline {
         $crate = (new SynParser($tokens))->parseFile();
         self::annotate($crate, $tokens);
 
-        $preludeTokens = (new Lexer(file_get_contents(__DIR__ . '/prelude.rs')))->tokenize();
-        $prelude = (new SynParser($preludeTokens))->parseFile();
-        self::annotate($prelude, $preludeTokens);
-
-        $r = new Resolver($crate, $prelude);
-        $lower = new Lower($r, $tokens, $preludeTokens);
-        $lower->lowerAll();
-        $main = $lower->main();
-        if ($dumpMir) {
-            foreach ($lower->bodies as $b) {
-                if ($b->def->module() !== $r->prelude) fwrite(STDERR, $b->dump() . "\n");
-            }
+        // #![no_core]: the crate defines its own lang items; no prelude
+        $prelude = null;
+        $preludeTokens = [];
+        if (!self::hasInnerAttr($crate, $tokens, 'no_core')) {
+            $preludeTokens = (new Lexer(file_get_contents(__DIR__ . '/prelude.rs')))->tokenize();
+            $prelude = (new SynParser($preludeTokens))->parseFile();
+            self::annotate($prelude, $preludeTokens);
         }
-        $code = (new Backend($lower))->compile($main, Elf::LOAD_ADDR + Elf::CODE_OFFSET);
-        (new Elf($code))->write($output);
+        $r = new Resolver($crate, $prelude);
+        return [$r, new Lower($r, $tokens, $preludeTokens)];
+    }
+
+    private static function hasInnerAttr(array $file, array $tokens, string $name): bool {
+        foreach ($file['attrs'] as $a) {
+            if (($tokens[$a['from'] + 1]->value ?? null) === $name) return true;
+        }
+        return false;
     }
 
     // Records #[derive(..)] names on structs and enums (the attribute token
-    // spans need the token array).
+    // spans need the token array), and rewrites `impl Trait` arguments.
     private static function annotate(array &$node, array $tokens): void {
         // `fn f(x: impl Tr)` is `fn f<I: Tr>(x: I)` with an unnameable I
         if (($node['k'] ?? null) === 'Fn') {
@@ -60,6 +90,14 @@ final class Pipeline {
                 $node['generics'][] = ['k' => 'TypeParam', 'attrs' => [], 'name' => $name, 'bounds' => $p['type']['bounds'], 'default' => null];
                 $node['params'][$i]['type'] = ['k' => 'PathType', 'path' => ['k' => 'Path', 'global' => false, 'segs' => [['name' => $name]]], 'l' => $p['type']['l'] ?? null];
             }
+        }
+        // attribute names on items (#[rustc_intrinsic], #[lang = ..])
+        if (isset($node['k'], $node['attrs']) && is_array($node['attrs'])) {
+            $names = [];
+            foreach ($node['attrs'] as $a) {
+                if (isset($a['from'])) $names[] = $tokens[$a['from'] + 1]->value ?? null;
+            }
+            $node['attr_names'] = $names;
         }
         if (isset($node['k']) && in_array($node['k'], ['Struct', 'Enum', 'Union'], true)) {
             $names = [];
