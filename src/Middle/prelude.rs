@@ -135,3 +135,142 @@ extern "rust-intrinsic" {
     fn std_bitcopy<T>(r: &T) -> T;
     fn std_bitwrite<T>(p: *mut T, v: T);
 }
+
+// ---- heap ------------------------------------------------------------------------
+
+extern "rust-intrinsic" {
+    fn rt_alloc(size: usize) -> *mut u8;
+    fn copy_bytes(src: *const u8, dst: *mut u8, n: usize);
+    fn ptr_add(p: *mut u8, n: usize) -> *mut u8;
+    fn size_of<T>() -> usize;
+    fn str_from_raw_parts(p: *const u8, len: usize) -> &'static str;
+    fn str_ptr(s: &str) -> *const u8;
+    fn str_len(s: &str) -> usize;
+}
+
+impl str {
+    pub fn len(&self) -> usize {
+        str_len(self)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        str_len(self) == 0
+    }
+
+    pub fn to_string(&self) -> String {
+        String::from(self)
+    }
+
+    pub fn as_bytes_ptr(&self) -> *const u8 {
+        str_ptr(self)
+    }
+}
+
+pub struct String {
+    ptr: *mut u8,
+    len: usize,
+    cap: usize,
+}
+
+impl String {
+    pub fn new() -> String {
+        String { ptr: 0 as *mut u8, len: 0, cap: 0 }
+    }
+
+    pub fn from(s: &str) -> String {
+        let mut r = String::new();
+        r.push_str(s);
+        r
+    }
+
+    pub fn with_capacity(n: usize) -> String {
+        let mut r = String::new();
+        r.reserve(n);
+        r
+    }
+
+    pub fn as_str(&self) -> &str {
+        str_from_raw_parts(self.ptr as *const u8, self.len)
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.cap
+    }
+
+    pub fn reserve(&mut self, n: usize) {
+        if self.len + n <= self.cap {
+            return;
+        }
+        let mut cap = self.cap * 2;
+        if cap < self.len + n {
+            cap = self.len + n;
+        }
+        if cap < 8 {
+            cap = 8;
+        }
+        let p = rt_alloc(cap);
+        copy_bytes(self.ptr as *const u8, p, self.len);
+        self.ptr = p;
+        self.cap = cap;
+    }
+
+    pub fn push_str(&mut self, s: &str) {
+        let n = str_len(s);
+        self.reserve(n);
+        copy_bytes(str_ptr(s), ptr_add(self.ptr, self.len), n);
+        self.len += n;
+    }
+
+    pub fn push(&mut self, c: char) {
+        let v = c as u32;
+        if v < 0x80 {
+            self.push_byte(v as u8);
+        } else if v < 0x800 {
+            self.push_byte((0xC0 | (v >> 6)) as u8);
+            self.push_byte((0x80 | (v & 0x3F)) as u8);
+        } else if v < 0x10000 {
+            self.push_byte((0xE0 | (v >> 12)) as u8);
+            self.push_byte((0x80 | ((v >> 6) & 0x3F)) as u8);
+            self.push_byte((0x80 | (v & 0x3F)) as u8);
+        } else {
+            self.push_byte((0xF0 | (v >> 18)) as u8);
+            self.push_byte((0x80 | ((v >> 12) & 0x3F)) as u8);
+            self.push_byte((0x80 | ((v >> 6) & 0x3F)) as u8);
+            self.push_byte((0x80 | (v & 0x3F)) as u8);
+        }
+    }
+
+    fn push_byte(&mut self, b: u8) {
+        self.reserve(1);
+        unsafe {
+            *ptr_add(self.ptr, self.len) = b;
+        }
+        self.len += 1;
+    }
+
+    pub fn clone(&self) -> String {
+        String::from(self.as_str())
+    }
+}
+
+pub struct Box<T> {
+    ptr: *mut T,
+}
+
+impl<T> Box<T> {
+    pub fn new(v: T) -> Box<T> {
+        let p = rt_alloc(size_of::<T>()) as *mut T;
+        unsafe {
+            std_bitwrite(p, v);
+        }
+        Box { ptr: p }
+    }
+}

@@ -3,6 +3,7 @@
 require_once __DIR__ . '/Resolver.php';
 require_once __DIR__ . '/Infer.php';
 require_once __DIR__ . '/Mir.php';
+require_once __DIR__ . '/MoveCheck.php';
 require_once __DIR__ . '/../Syntax/SynParser.php';
 
 final class RustError extends RuntimeException {}
@@ -45,6 +46,7 @@ final class Lower {
         foreach ($this->r->all as $d) {
             if ($d->kind === 'fn' && $d->syn['body'] !== null && $d->parent?->kind !== 'trait') {
                 $this->bodies[$d->id] = $this->lowerFn($d);
+                (new MoveCheck($this->bodies[$d->id], $d->name))->check();
             }
         }
     }
@@ -79,7 +81,8 @@ final class Lower {
                 if ($g['k'] === 'TypeParam') $params[$g['name']] = Ty::param($g['name'], $i, $x->id);
             }
         }
-        $env = ['params' => $params, 'self' => null, 'infer' => null];
+        // names in a signature resolve where the item is declared
+        $env = ['params' => $params, 'self' => null, 'infer' => null, 'scope' => $d->scope()];
         foreach ($chain as $x) {
             if ($x->kind === 'impl') $env['self'] = $this->implSelf[$x->id] ?? $this->lowerTy($x->syn['self'], $env);
         }
@@ -251,6 +254,7 @@ final class Lower {
         $this->inf = new Infer();
         $this->env = $sig['env'];
         $this->env['infer'] = $this->inf;
+        $this->env['scope'] = null; // in a body: the current block's scope (scopeDef)
         $this->scopeDef = $f->scope();
         $this->body = new Body($f, $this->allParams($f));
         $this->scopes = [[]];
@@ -294,10 +298,21 @@ final class Lower {
             if ($l->ty->hasInfer()) throw new RustError("type annotations needed" . ($l->name ? " for `{$l->name}`" : '') . " in `{$this->fn->name}`");
         }
         foreach ($this->body->blocks as $b) {
-            foreach ($b->stmts as $k => $s) $b->stmts[$k] = $this->mapTys($s, $deep);
+            foreach ($b->stmts as $k => $s) $b->stmts[$k] = $this->settleMoves($this->mapTys($s, $deep));
             if ($b->term === null) $b->term = ['unreachable'];
-            $b->term = $this->mapTys($b->term, $deep);
+            $b->term = $this->settleMoves($this->mapTys($b->term, $deep));
         }
+    }
+
+    // Whether an operand copies or moves depends on its type, which may only
+    // be known once the whole body is checked: decide it now.
+    private function settleMoves(mixed $x): mixed {
+        if (!is_array($x)) return $x;
+        if (count($x) === 2 && ($x[0] === 'copy' || $x[0] === 'move') && $x[1] instanceof Place) {
+            return [$this->isCopy($this->body->placeTy($x[1])) ? 'copy' : 'move', $x[1]];
+        }
+        foreach ($x as $k => $v) $x[$k] = $this->settleMoves($v);
+        return $x;
     }
 
     // Applies $f to every Ty inside a MIR statement / terminator / operand.
@@ -408,6 +423,26 @@ final class Lower {
         $got = $this->inf->shallow($this->opTy($op));
         $w = $this->inf->shallow($want);
         if ($got instanceof TyNever) return ['use', $op];
+        if ($got instanceof TyRef && $w instanceof TyRef && (!$w->mut || $got->mut)) {
+            // deref coercion: &String to &str, &Box<T> to &T, &&T to &T
+            $gi = $this->inf->shallow($got->inner);
+            $wi = $this->inf->shallow($w->inner);
+            if (!$wi instanceof TyInfer && !$gi instanceof TyInfer && !$this->inf->probe(fn() => $this->inf->unify($gi, $wi))
+                && !($gi instanceof TyArray && $wi instanceof TySlice)) {
+                $p = $this->opPlace($op)->project('deref', null, $got->inner);
+                $t = $gi;
+                for ($i = 0; $i < 4; $i++) {
+                    $step = $this->derefStep($p, $t, $node);
+                    if ($step === null) break;
+                    [$p, $t] = $step;
+                    if ($this->inf->probe(fn() => $this->inf->unify($wi, $t))) {
+                        $r = $this->temp(Ty::ref($t, $w->mut));
+                        $this->assign($r, ['ref', $w->mut, $p]);
+                        return ['use', ['copy', $r]];
+                    }
+                }
+            }
+        }
         if ($got instanceof TyRef && $w instanceof TyRef && !$w->mut) {
             $gi = $this->inf->shallow($got->inner);
             $wi = $this->inf->shallow($w->inner);
@@ -616,11 +651,11 @@ final class Lower {
         switch ($e['type']) {
             case 'TRUE': return ['const', Ty::bool(), true];
             case 'FALSE': return ['const', Ty::bool(), false];
-            case 'CHAR_LIT': return ['const', Ty::char(), mb_ord($e['value'], 'UTF-8')];
+            case 'CHAR_LIT': return ['const', Ty::char(), self::codePoint($e['value'])];
             case 'STR_LIT': return ['const', Ty::ref(Ty::str()), $e['value']];
             case 'INT_LIT':
                 $v = $e['value'];
-                if (is_string($v)) $v = (int)$v;
+                if (is_string($v)) $v = self::bigInt($v);
                 if ($e['suffix'] !== null && $e['suffix'] !== '') {
                     if (!in_array($e['suffix'], Ty::INT_NAMES, true)) throw $this->err("invalid suffix `{$e['suffix']}`", $e);
                     $ty = Ty::int($e['suffix']);
@@ -639,6 +674,36 @@ final class Lower {
                 return ['const', $ty, $v];
         }
         throw $this->err("The literal {$e['type']} is not supported yet", $e);
+    }
+
+    // The code point of a one-character UTF-8 string (no mbstring needed).
+    public static function codePoint(string $s): int {
+        $b = ord($s[0]);
+        if ($b < 0x80) return $b;
+        $n = $b >= 0xF0 ? 4 : ($b >= 0xE0 ? 3 : 2);
+        $cp = $b & (0xFF >> ($n + 1));
+        for ($i = 1; $i < $n; $i++) $cp = ($cp << 6) | (ord($s[$i]) & 0x3F);
+        return $cp;
+    }
+
+    // An integer literal beyond PHP's int range (the lexer keeps its text), as
+    // its 64-bit two's complement: 16-bit limbs, so nothing overflows.
+    public static function bigInt(string $text): int {
+        $base = 10;
+        if (preg_match('/^0([xob])(.*)$/', $text, $m)) {
+            $base = ['x' => 16, 'o' => 8, 'b' => 2][$m[1]];
+            $text = $m[2];
+        }
+        $limbs = [0, 0, 0, 0];
+        foreach (str_split(strtolower($text)) as $ch) {
+            $carry = intval($ch, 36);
+            for ($i = 0; $i < 4; $i++) {
+                $x = $limbs[$i] * $base + $carry;
+                $limbs[$i] = $x & 0xFFFF;
+                $carry = $x >> 16;
+            }
+        }
+        return ($limbs[3] << 48) | ($limbs[2] << 32) | ($limbs[1] << 16) | $limbs[0];
     }
 
     private function isPathPattern(array $pat): bool {
@@ -870,6 +935,7 @@ final class Lower {
                 $p = $this->placeOrTemp($e['expr'], null);
                 $t = $this->inf->shallow($this->body->placeTy($p));
                 if ($t instanceof TyRef || $t instanceof TyPtr) return $p->project('deref', null, $t->inner);
+                if ($this->isLang($t, 'Box')) return $this->derefStep($p, $t, $e)[0];
                 throw $this->err('type `' . $this->inf->deep($t) . '` cannot be dereferenced', $e);
             case 'Field':
                 $p = $this->autoderef($this->placeOrTemp($e['expr'], null));
@@ -919,13 +985,44 @@ final class Lower {
         return $t;
     }
 
-    // Follows references (field access and indexing see through them).
+    // Follows references and boxes (field access and indexing see through them).
     private function autoderef(Place $p): Place {
         while (true) {
             $t = $this->inf->shallow($this->body->placeTy($p));
-            if (!$t instanceof TyRef) return $p;
-            $p = $p->project('deref', null, $t->inner);
+            if (!$t instanceof TyRef && !$this->isLang($t, 'Box')) return $p;
+            $p = $this->derefStep($p, $t, null)[0];
         }
+    }
+
+    // Is $t the prelude's type $name (String, Box, ...)?
+    private function isLang(Ty $t, string $name): bool {
+        return $t instanceof TyAdt && $t->def->name === $name && $t->def->module() === $this->r->prelude;
+    }
+
+    // One step of auto-deref: [place, its type] through a reference, a Box,
+    // or a String (to its str), or null.
+    private function derefStep(Place $p, Ty $t, ?array $node): ?array {
+        if ($t instanceof TyRef) return [$p->project('deref', null, $t->inner), $this->inf->shallow($t->inner)];
+        if ($this->isLang($t, 'Box')) {
+            $inner = $t->args[0];
+            return [$p->project('field', 0, Ty::ptr($inner, true))->project('deref', null, $inner), $this->inf->shallow($inner)];
+        }
+        if ($this->isLang($t, 'String')) {
+            $s = $this->callMethodOn($p, $t, 'as_str', $node ?? ['l' => null]);
+            $sp = $this->opPlace($s);
+            return [$sp->project('deref', null, Ty::str()), Ty::str()];
+        }
+        return null;
+    }
+
+    // Calls an inherent `&self` method of a prelude type on the value at $p.
+    private function callMethodOn(Place $p, Ty $t, string $name, array $node): array {
+        $found = $this->findMethod($t, $name) ?? throw $this->err("no method `$name` on `$t`", $node);
+        [$fn, $implArgs, $self] = $found;
+        $this->inf->unify($self, $t);
+        $r = $this->temp(Ty::ref($t));
+        $this->assign($r, ['ref', false, $p]);
+        return $this->callFn($fn, $implArgs, [], $node, null, ['copy', $r]);
     }
 
     private function assertTrue(array $cond, string $msg): void {
@@ -1107,7 +1204,8 @@ final class Lower {
                 || ($from instanceof TyAdt && $from->def->kind === 'enum' && $this->fieldless($from->def)),
             $toS instanceof TyChar => $from === Ty::int('u8') || $from instanceof TyChar,
             $toS instanceof TyBool => $from instanceof TyBool,
-            $toS instanceof TyPtr => $from instanceof TyPtr || $from instanceof TyRef || $from instanceof TyInt || $from instanceof TyFnDef,
+            $toS instanceof TyPtr => $from instanceof TyPtr || $from instanceof TyRef || $from instanceof TyInt || $from instanceof TyFnDef
+                || ($from instanceof TyInfer && $from->int && $this->inf->unify($from, Ty::int('usize'))),
             $toS instanceof TyFnPtr => $from instanceof TyFnDef || $from instanceof TyFnPtr,
             default => $this->inf->probe(fn() => $this->inf->unify($from, $toS)),
         };
@@ -1590,7 +1688,7 @@ final class Lower {
         }
         $dest = $this->temp($ret);
         $next = $this->body->newBlock();
-        $callee = $this->isIntrinsic($d) ? ['intrinsic', $d->name] : ['fn', $d, $args];
+        $callee = $this->isIntrinsic($d) ? ['intrinsic', $d->name, $args] : ['fn', $d, $args];
         $this->term(['call', $callee, $ops, $dest, $next]);
         $this->bb = $next;
         if ($this->inf->shallow($ret) instanceof TyNever) {
@@ -1615,9 +1713,9 @@ final class Lower {
         while (true) {
             $found = $this->findMethod($t, $e['name']);
             if ($found !== null) break;
-            if ($t instanceof TyRef) {
-                $p = $p->project('deref', null, $t->inner);
-                $t = $this->inf->shallow($t->inner);
+            $step = $this->derefStep($p, $t, $e);
+            if ($step !== null) {
+                [$p, $t] = $step;
                 continue;
             }
             throw $this->err("no method named `{$e['name']}` found for `" . $this->inf->deep($rt) . "` in the current scope", $e);
@@ -1745,7 +1843,7 @@ final class Lower {
         if (count($fmt) !== 1 || $fmt[0]->type !== 'STR_LIT') throw $this->err('format argument must be a string literal', $node);
         $s = $fmt[0]->value;
         $ops = [];
-        foreach ($args as $a) $ops[] = $this->operandOf($this->expr($this->parseExpr($a, $node)));
+        foreach ($args as $a) $ops[] = $this->borrowArg($this->placeOrTemp($this->parseExpr($a, $node), null));
         $pieces = [];
         $lit = '';
         $next = 0;
@@ -1767,7 +1865,7 @@ final class Lower {
             } else {
                 $l = $this->lookupLocal($arg);
                 if ($l === null) throw $this->err("cannot find value `$arg` in this scope", $node);
-                $op = $this->operandOf($this->use(new Place($l)));
+                $op = $this->borrowArg(new Place($l));
             }
             if ($lit !== '') { $pieces[] = $lit; $lit = ''; }
             $pieces[] = [$op, $fmtSpec];
@@ -1775,6 +1873,13 @@ final class Lower {
         if ($lit !== '') $pieces[] = $lit;
         if ($next < count($ops) && !preg_match('/\{\d/', $s)) throw $this->err('argument never used', $node);
         return $pieces;
+    }
+
+    // format_args! takes its arguments by reference.
+    private function borrowArg(Place $p): array {
+        $r = $this->temp(Ty::ref($this->body->placeTy($p)));
+        $this->assign($r, ['ref', false, $p]);
+        return ['copy', $r];
     }
 
     private function printMacro(array $toks, bool $newline, bool $stderr, array $node): void {
@@ -1817,6 +1922,16 @@ final class Lower {
             if ($spec === '?') $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), "'"]]);
             $this->intrinsic('print_char', [$fdOp, $op]);
             if ($spec === '?') $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), "'"]]);
+            return;
+        }
+        if ($this->isLang($t, 'String')) {
+            $s = $this->callMethodOn($this->opPlace($op), $t, 'as_str', $node);
+            $this->printValue($s, $fd, $node, $spec);
+            return;
+        }
+        if ($this->isLang($t, 'Box')) {
+            [$p] = $this->derefStep($this->opPlace($op), $t, $node);
+            $this->printValue($this->use($p), $fd, $node, $spec);
             return;
         }
         if ($t instanceof TyTuple && $t->isUnit() && $spec === '?') { $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), '()']]); return; }

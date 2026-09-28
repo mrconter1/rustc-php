@@ -632,7 +632,7 @@ final class Backend {
     private function call(array $callee, array $ops, Place $dest): void {
         $a = $this->a;
         if ($callee[0] === 'intrinsic') {
-            $this->intrinsicCall($callee[1], $ops, $dest);
+            $this->intrinsicCall($callee[1], $ops, $dest, array_map(fn($t) => $this->ty($t), $callee[2] ?? []));
             return;
         }
         $sizes = [];
@@ -669,9 +669,64 @@ final class Backend {
 
     // ---- intrinsics and runtime -------------------------------------------------------------------
 
-    private function intrinsicCall(string $name, array $ops, Place $dest): void {
+    // Stores RAX (and RDX as a second word when $fat) into the destination place.
+    private function storeResult(Place $dest, bool $fat = false): void {
+        $a = $this->a;
+        $a->push(Asm::RAX);
+        $a->push(Asm::RDX);
+        $this->addr($dest);
+        $a->movRR(Asm::RDI, Asm::RAX);
+        $a->pop(Asm::RDX);
+        $a->pop(Asm::RAX);
+        $size = $this->layout($this->placeTy($dest))->size;
+        $a->store(Asm::RDI, 0, Asm::RAX, $fat ? 8 : $size);
+        if ($fat) $a->store(Asm::RDI, 8, Asm::RDX);
+    }
+
+    private function intrinsicCall(string $name, array $ops, Place $dest, array $targs): void {
         $a = $this->a;
         switch ($name) {
+            case 'rt_alloc':
+                $this->load($ops[0], Asm::RDI);
+                $a->call($this->rt('alloc'));
+                $this->storeResult($dest);
+                return;
+            case 'size_of':
+                $a->movImm(Asm::RAX, $this->layout($targs[0])->size);
+                $this->storeResult($dest);
+                return;
+            case 'copy_bytes':
+                // (src, dst, n)
+                $this->load($ops[2]);
+                $a->push(Asm::RAX);
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->load($ops[0], Asm::RSI);
+                $a->pop(Asm::RDI);
+                $a->pop(Asm::RCX);
+                $a->repMovsb();
+                return;
+            case 'ptr_add':
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->pop(Asm::RCX);
+                $a->add(Asm::RAX, Asm::RCX);
+                $this->storeResult($dest);
+                return;
+            case 'str_from_raw_parts':
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->pop(Asm::RDX);
+                $this->storeResult($dest, true);
+                return;
+            case 'str_ptr':
+            case 'str_len':
+                $this->strArg($ops[0], Asm::RSI, Asm::RDX);
+                $a->movRR(Asm::RAX, $name === 'str_ptr' ? Asm::RSI : Asm::RDX);
+                $this->storeResult($dest);
+                return;
             case 'print_str':
                 // (fd, &str)
                 $this->strArg($ops[1], Asm::RSI, Asm::RDX);
@@ -760,6 +815,57 @@ final class Backend {
 
     private function runtime(): void {
         $a = $this->a;
+        if (isset($this->rt['alloc'])) {
+            // rdi = size -> rax: a bump allocator over brk, 16-byte aligned,
+            // growing the break 1 MiB at a time; nothing is ever freed
+            $cur = $a->label();
+            $end = $a->label();
+            $a->bind($this->rt['alloc']);
+            $a->addImm(Asm::RDI, 15);
+            $a->andImm(Asm::RDI, -16);
+            $a->movLabel(Asm::R9, $cur);
+            $a->load(Asm::RSI, Asm::R9, 0);
+            $have = $a->label();
+            $a->test(Asm::RSI, Asm::RSI);
+            $a->jcc(Asm::NE, $have);
+            $a->push(Asm::RDI);
+            $a->movImm(Asm::RDI, 0);
+            $a->movImm(Asm::RAX, 12);
+            $a->syscall();
+            $a->pop(Asm::RDI);
+            $a->movLabel(Asm::R9, $cur);
+            $a->store(Asm::R9, 0, Asm::RAX);
+            $a->movLabel(Asm::R9, $end);
+            $a->store(Asm::R9, 0, Asm::RAX);
+            $a->movRR(Asm::RSI, Asm::RAX);
+            $a->bind($have);
+            $a->movRR(Asm::RDX, Asm::RSI);
+            $a->add(Asm::RDX, Asm::RDI);
+            $a->movLabel(Asm::R9, $end);
+            $a->load(Asm::R8, Asm::R9, 0);
+            $fits = $a->label();
+            $a->cmp(Asm::RDX, Asm::R8);
+            $a->jcc(Asm::BE, $fits);
+            $a->push(Asm::RSI);
+            $a->push(Asm::RDX);
+            $a->movRR(Asm::RDI, Asm::RDX);
+            $a->addImm(Asm::RDI, 0x100000);
+            $a->movImm(Asm::RAX, 12);
+            $a->syscall();
+            $a->movLabel(Asm::R9, $end);
+            $a->store(Asm::R9, 0, Asm::RAX);
+            $a->pop(Asm::RDX);
+            $a->pop(Asm::RSI);
+            $a->bind($fits);
+            $a->movLabel(Asm::R9, $cur);
+            $a->store(Asm::R9, 0, Asm::RDX);
+            $a->movRR(Asm::RAX, Asm::RSI);
+            $a->ret();
+            $a->bind($cur);
+            $a->data(str_repeat("\0", 8));
+            $a->bind($end);
+            $a->data(str_repeat("\0", 8));
+        }
         if (isset($this->rt['print_i64'])) {
             // rdi = fd, rax = value
             $a->bind($this->rt['print_i64']);
