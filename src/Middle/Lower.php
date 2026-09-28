@@ -33,6 +33,10 @@ final class Lower {
     private Def $scopeDef;          // module or block scope names resolve in
     private array $env;             // generic environment of the current item
     private array $pendingChecks = [];
+    private ?array $opaqueCtx = null;   // [fn Def, next index] while lowering a return type
+    private array $opaqueSyn = [];      // fn id => k => [bounds syntax, env]
+    public array $opaqueConcrete = [];  // fn id => k => the Ty the body returns
+    private array $opaqueVars = [];     // k => inference variable, in the defining body
     public array $closureInfo = [];     // closure def id => ['nparent' => generic args before the captures]
     private array $closureSigs = [];    // closure def id => ['params' => [Ty], 'ret' => Ty]
     private array $closureBodies = [];  // closures of the body being lowered (finished with it)
@@ -296,7 +300,12 @@ final class Lower {
             if ($p['k'] !== 'Param') throw $this->err('This parameter form is not supported yet', $f->syn);
             $params[] = $this->lowerTy($p['type'], $env);
         }
-        $ret = $f->syn['ret'] !== null ? $this->lowerTy($f->syn['ret'], $env) : Ty::unit();
+        $this->opaqueCtx = [$f, 0];
+        try {
+            $ret = $f->syn['ret'] !== null ? $this->lowerTy($f->syn['ret'], $env) : Ty::unit();
+        } finally {
+            $this->opaqueCtx = null;
+        }
         return $this->sigs[$f->id] = ['params' => $params, 'ret' => $ret, 'self' => $selfKind, 'env' => $env];
     }
 
@@ -344,6 +353,27 @@ final class Lower {
                 }
                 break;
         }
+        if ($t['k'] === 'ImplTrait' && $this->opaqueCtx !== null) {
+            // `-> impl Trait`: an opaque type of the function being declared
+            [$fn, $k] = $this->opaqueCtx;
+            $this->opaqueCtx[1]++;
+            $this->opaqueSyn[$fn->id][$k] = [$t['bounds'], $env];
+            return Ty::opaque($fn, $this->allParams($fn), $k);
+        }
+        if ($t['k'] === 'TraitObject') {
+            // `dyn Trait + Send + 'a`: the first trait that is not an auto trait
+            foreach ($t['bounds'] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $tr = $this->traitRef($b['path'], $env, $t);
+                if ($tr === null || in_array('auto', $tr[0]->syn['quals'] ?? [], true)) continue;
+                return Ty::dyn($tr[0], $tr[1], $tr[2] ?? []);
+            }
+            foreach ($t['bounds'] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $tr = $this->traitRef($b['path'], $env, $t);
+                if ($tr !== null) return Ty::dyn($tr[0], $tr[1], $tr[2] ?? []);
+            }
+        }
         throw $this->err("The type {$t['k']} is not supported by the new pipeline yet", $t);
     }
 
@@ -377,6 +407,11 @@ final class Lower {
             // `Type::Name`: an associated type of a trait the type implements
             $base = $this->pathTy(['k' => 'Path', 'global' => $path['global'], 'segs' => array_slice($segs, 0, -1)], $env, $node);
             return $this->assocType($base, end($segs)['name'], $env, $node);
+        }
+        // a module named like a primitive (core's `mod str`) is not a type:
+        // the primitive is meant
+        if ($res !== null && !$res[1] && $res[0]->kind === 'mod' && count($segs) === 1 && $this->primitiveTy($segs[0]['name']) !== null) {
+            return $this->primitiveTy($segs[0]['name']);
         }
         if ($res === null || $res[1]) {
             if (count($segs) === 1 && !isset($segs[0]['args'])) {
@@ -501,7 +536,10 @@ final class Lower {
         $this->scopes = [[]];
         $this->loops = [];
         $this->dead = false;
-        $this->body->newLocal($sig['ret'], 'return');
+        $this->opaqueVars = [];
+        $ret = $this->revealOwn($sig['ret'], $f);
+        $sig['ret'] = $ret;
+        $this->body->newLocal($ret, 'return');
         $this->bb = $this->body->newBlock();
         $patterned = [];
         foreach ($f->syn['params'] ?? [] as $i => $p) {
@@ -525,7 +563,66 @@ final class Lower {
             $this->term(['return']);
         }
         $this->finish();
+        foreach ($this->opaqueVars as $k => $v) $this->opaqueConcrete[$f->id][$k] = $this->inf->deep($v, true);
         return $this->body;
+    }
+
+    // Replaces this function's own opaque return types by inference variables.
+    private function revealOwn(Ty $t, Def $f): Ty {
+        if ($t instanceof TyOpaque && $t->fn === $f) return $this->opaqueVars[$t->k] ??= $this->inf->fresh();
+        if (!$t->children()) return $t;
+        return $t->map(fn(Ty $c) => $this->revealOwn($c, $f));
+    }
+
+    // For code generation: opaque types replaced by what their functions return.
+    public function reveal(Ty $t): Ty {
+        if (!str_contains($t->key, 'impl#')) return $t;
+        if ($t instanceof TyOpaque) {
+            $c = $this->opaqueConcrete[$t->fn->id][$t->k] ?? throw new RustError("the concrete type of `impl Trait` in `{$t->fn->name}` is unknown");
+            return $this->reveal(Ty::subst($c, $this->argMap($t->fn, $t->args)));
+        }
+        return $t->map(fn(Ty $c) => $this->reveal($c));
+    }
+
+    // The bounds of an opaque type, like boundsOf for a parameter:
+    // [[trait, args, eqs], ...], and its Fn(..) sugar bound if any.
+    private array $opaqueBoundsCache = [];
+
+    private function opaqueBounds(TyOpaque $o): array {
+        if (isset($this->opaqueBoundsCache[$o->key])) return $this->opaqueBoundsCache[$o->key];
+        $this->opaqueBoundsCache[$o->key] = [];
+        $this->sig($o->fn);
+        [$bounds, $env] = $this->opaqueSyn[$o->fn->id][$o->k] ?? [[], []];
+        $map = $this->argMap($o->fn, $o->args);
+        $out = [];
+        foreach ($bounds as $b) {
+            if ($b['k'] !== 'TraitBound') continue;
+            $tr = $this->traitRef($b['path'], $env, null);
+            if ($tr !== null) $out[] = [$tr[0], array_map(fn($a) => Ty::subst($a, $map), $tr[1]), array_map(fn($a) => Ty::subst($a, $map), $tr[2] ?? [])];
+            $seg = end($b['path']['segs']);
+            if (in_array($seg['name'], ['Fn', 'FnMut', 'FnOnce'], true) && isset($seg['fn_args'])) {
+                $params = array_map(fn($x) => Ty::subst($this->lowerTy($x, $env), $map), $seg['fn_args']['inputs']);
+                $ret = $seg['fn_args']['output'] !== null ? Ty::subst($this->lowerTy($seg['fn_args']['output'], $env), $map) : Ty::unit();
+                $out['fn'] = [$params, $ret];
+            }
+        }
+        return $this->opaqueBoundsCache[$o->key] = $out;
+    }
+
+    // Opaque types and trait objects behave like a parameter bounded by
+    // their traits: these give those bounds, supertraits included.
+    private function boundsOfOpaqueOrDyn(Ty $t): array {
+        if ($t instanceof TyOpaque) $out = array_values(array_filter($this->opaqueBounds($t), 'is_int', ARRAY_FILTER_USE_KEY));
+        else $out = [[$t->trait, $t->args, $t->eqs]];
+        for ($i = 0; $i < count($out); $i++) {
+            $tr = $out[$i][0];
+            foreach ($tr->syn['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $sup = $this->traitRef($b['path'], $this->envFor($tr), $tr->syn);
+                if ($sup !== null && !in_array($sup[0], array_column($out, 0), true)) $out[] = $sup;
+            }
+        }
+        return $out;
     }
 
     // Resolves every inference variable in the body, defaulting integer
@@ -711,6 +808,17 @@ final class Lower {
             }
         }
         if ($got instanceof TyFnDef && $w instanceof TyFnPtr) return ['cast', $op, $w];
+        // &T to &dyn Trait (T: Trait), also for raw pointers
+        if (($w instanceof TyRef || $w instanceof TyPtr) && ($got instanceof TyRef || $got instanceof TyPtr)
+            && ($wi = $this->inf->shallow($w->inner)) instanceof TyDyn && !($this->inf->shallow($got->inner) instanceof TyDyn)) {
+            $gi = $got->inner;
+            $this->pendingChecks[] = function () use ($gi, $wi, $node) {
+                if (!$this->implements($gi, $wi->trait, $wi->args, $this->inf)) {
+                    throw $this->err('the trait bound `' . $this->inf->deep($gi, true) . ": {$wi->trait->name}` is not satisfied", $node);
+                }
+            };
+            return ['cast', $op, $w];
+        }
         // &T / &mut T to *const T / *mut T, *mut T to *const T, &mut [T; N] to &mut [T]
         if ($w instanceof TyPtr && ($got instanceof TyRef || $got instanceof TyPtr) && (!$w->mut || $got->mut)) {
             $gi = $this->inf->shallow($got->inner);
@@ -2240,6 +2348,9 @@ final class Lower {
         if ($ft instanceof TyParam && ($fb = $this->fnBound($ft)) !== null) {
             return $this->dynCall($f, $ft, $fb[0], $fb[1], $e);
         }
+        if ($ft instanceof TyOpaque && ($fb = $this->opaqueBounds($ft)['fn'] ?? null) !== null) {
+            return $this->dynCall($f, $ft, $fb[0], $fb[1], $e);
+        }
         if ($ft instanceof TyFnPtr) {
             $ops = $this->args($e['args'], $ft->params, $e);
             $dest = $this->temp($ft->ret);
@@ -2422,8 +2533,8 @@ final class Lower {
             $self = $this->instImplSelf($im, $implArgs);
             if ($this->inf->probe(fn() => $this->inf->unify($self, $t))) return [$fn, $implArgs, $self];
         }
-        if ($t instanceof TyParam) {
-            foreach ($this->boundsOf($t) as [$tr, $targs]) {
+        if ($t instanceof TyParam || $t instanceof TyOpaque || $t instanceof TyDyn) {
+            foreach ($t instanceof TyParam ? $this->boundsOf($t) : $this->boundsOfOpaqueOrDyn($t) as [$tr, $targs]) {
                 $fn = $tr->assoc[$name] ?? null;
                 if ($fn !== null && $fn->kind === 'fn') return [$fn, [$t, ...$targs], $t];
             }
@@ -2480,11 +2591,11 @@ final class Lower {
     private function normalizeInner(TyProj $p, Infer $inf): Ty {
         $self = $inf->shallow($p->self);
         if ($self instanceof TyInfer) return $p;
-        if ($self instanceof TyParam) {
-            foreach ($this->boundsOf($self) as $bound) {
+        if ($self instanceof TyParam || $self instanceof TyOpaque || $self instanceof TyDyn) {
+            foreach ($self instanceof TyParam ? $this->boundsOf($self) : $this->boundsOfOpaqueOrDyn($self) as $bound) {
                 if ($bound[0] === $p->trait && isset($bound[2][$p->name])) return $bound[2][$p->name];
             }
-            return $p;
+            if ($self instanceof TyParam) return $p;
         }
         if ($self instanceof TyProj) {
             $n = $this->normalize($self, $inf);
@@ -2605,6 +2716,10 @@ final class Lower {
             foreach ($this->boundsOf($t) as [$tr]) if ($tr === $trait) return true;
             return false;
         }
+        if ($t instanceof TyOpaque || $t instanceof TyDyn) {
+            foreach ($this->boundsOfOpaqueOrDyn($t) as [$tr]) if ($tr === $trait) return true;
+            return $this->selectImpl($trait, $t, $targs, $inf) !== null; // blanket impls
+        }
         return $this->selectImpl($trait, $t, $targs, $inf) !== null;
     }
 
@@ -2617,7 +2732,7 @@ final class Lower {
         switch ($lang) {
             case 'sized':
                 if ($t instanceof TyParam) return null; // from its bounds (?Sized opts out)
-                return !($t instanceof TyStr || $t instanceof TySlice);
+                return !($t instanceof TyStr || $t instanceof TySlice || $t instanceof TyDyn);
             case 'pointee_sized': case 'meta_sized': case 'destruct': case 'pointee_trait': case 'discriminant_kind':
             case 'tuple_trait':
                 return $lang === 'tuple_trait' ? ($t instanceof TyTuple || $t instanceof TyParam ? null : false) : true;

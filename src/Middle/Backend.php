@@ -81,7 +81,7 @@ final class Backend {
     // ---- layout ---------------------------------------------------------------------------
 
     private function ty(Ty $t): Ty {
-        return $this->lower->concrete(Ty::subst($t, $this->map));
+        return $this->lower->concrete($this->lower->reveal(Ty::subst($t, $this->map)));
     }
 
     public function layout(Ty $t): Layout {
@@ -104,7 +104,7 @@ final class Backend {
     }
 
     private function isUnsized(Ty $t): bool {
-        return $t instanceof TyStr || $t instanceof TySlice;
+        return $t instanceof TyStr || $t instanceof TySlice || $t instanceof TyDyn;
     }
 
     private function structLayout(array $tys): Layout {

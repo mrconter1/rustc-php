@@ -85,6 +85,15 @@ abstract class Ty {
         return self::intern(new TyProj($trait, $self, array_values($args), $name));
     }
 
+    public static function opaque(Def $fn, array $args, int $k): TyOpaque {
+        return self::intern(new TyOpaque($fn, array_values($args), $k));
+    }
+
+    public static function dyn(Def $trait, array $args, array $eqs): TyDyn {
+        ksort($eqs);
+        return self::intern(new TyDyn($trait, array_values($args), $eqs));
+    }
+
     public static function const(int $value): TyConst {
         return self::intern(new TyConst($value));
     }
@@ -240,6 +249,35 @@ final class TyProj extends Ty {
 
     public function map(callable $f): Ty {
         return Ty::proj($this->trait, $f($this->self), array_map($f, $this->args), $this->name);
+    }
+}
+
+// `impl Trait` in a function's return type: the $k-th one of function $fn
+// with its generic arguments. Outside the function only its bounds are
+// known; its concrete type is inferred from the body (Lower::opaqueConcrete).
+final class TyOpaque extends Ty {
+    public function __construct(public readonly Def $fn, public readonly array $args, public readonly int $k) {
+        $this->key = 'impl#' . $fn->id . '.' . $k . ($args ? '<' . implode(',', array_map(fn($a) => $a->key, $args)) . '>' : '');
+    }
+
+    public function display(): string { return 'impl Trait'; }
+    public function children(): array { return $this->args; }
+    public function map(callable $f): Ty { return Ty::opaque($this->fn, array_map($f, $this->args), $this->k); }
+}
+
+// `dyn Trait<Args, Name = T>` (the unsized object type).
+final class TyDyn extends Ty {
+    public function __construct(public readonly Def $trait, public readonly array $args, public readonly array $eqs) {
+        $this->key = 'dyn ' . $trait->name . '#' . $trait->id
+            . ($args ? '<' . implode(',', array_map(fn($a) => $a->key, $args)) . '>' : '')
+            . ($eqs ? '{' . implode(',', array_map(fn($k, $v) => "$k=" . $v->key, array_keys($eqs), $eqs)) . '}' : '');
+    }
+
+    public function display(): string { return 'dyn ' . $this->trait->name; }
+    public function children(): array { return [...$this->args, ...array_values($this->eqs)]; }
+
+    public function map(callable $f): Ty {
+        return Ty::dyn($this->trait, array_map($f, $this->args), array_map($f, $this->eqs));
     }
 }
 
