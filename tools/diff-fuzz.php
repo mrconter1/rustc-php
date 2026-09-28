@@ -122,6 +122,24 @@ fn twice<T: Copy>(x: T) -> (T, T) {
     (x, x)
 }
 
+fn larger<'a>(x: &'a i32, y: &'a i32) -> &'a i32 {
+    if *x > *y { x } else { y }
+}
+
+fn second(v: &(i32, i32)) -> i32 {
+    v.1
+}
+
+struct Holder<'a> {
+    value: &'a i32,
+}
+
+impl<'a> Holder<'a> {
+    fn get(&self) -> i32 {
+        (*self.value * 2) % 10007
+    }
+}
+
 RS;
 
     public function program(): string {
@@ -157,7 +175,7 @@ RS;
         $mutable = array_values(array_filter($this->vars, fn($v) => $v[0] === 'v'));
         $target = $mutable ? $mutable[mt_rand(0, count($mutable) - 1)] : null;
         $n = count($this->vars);
-        switch ($target === null ? 0 : mt_rand(0, 13)) {
+        switch ($target === null ? 0 : mt_rand(0, 16)) {
             case 7:
                 // a closure capturing a variable
                 return "    let c$n = |z: i32| (z * " . mt_rand(-9, 9) . " + $target) % 10007;\n"
@@ -185,6 +203,18 @@ RS;
             case 13:
                 // an early return
                 return "    if " . $this->cond($fn_index) . " {\n        return " . $this->expr(1, $fn_index) . ";\n    }\n";
+            case 14:
+                // a function returning one of two borrowed locals
+                return "    let p$n = " . $this->expr(1, $fn_index) . ";\n    let q$n = " . $this->expr(1, $fn_index) . ";\n"
+                     . "    let r$n = larger(&p$n, &q$n);\n    $target = (*r$n + $target) % 10007;\n";
+            case 15:
+                // a struct holding a reference, and a method through it
+                return "    let p$n = " . $this->expr(1, $fn_index) . ";\n    let h$n = Holder { value: &p$n };\n"
+                     . "    $target = (h$n.get() - $target) % 10007;\n";
+            case 16:
+                // a tuple passed by reference
+                return "    let t$n = (" . $this->expr(1, $fn_index) . ", " . $this->expr(1, $fn_index) . ");\n"
+                     . "    $target = (second(&t$n) + $target) % 10007;\n";
         }
         switch ($target === null ? 0 : mt_rand(0, 7)) {
             case 3:

@@ -424,8 +424,8 @@ class OwnershipChecker {
             $expr_type = $this->exprType($stmt->value);
             // `let r = x;` with `x: &T` binds a reference (exprType derefs).
             $ref_type = $this->refAwareType($stmt->value);
-            if (str_starts_with($ref_type, '&') && ($stmt->type_name === null || str_starts_with($stmt->type_name, '&')
-                                                    || !$this->isRawPointerType($stmt->type_name))) {
+            if (str_starts_with($ref_type, '&') && !str_starts_with($ref_type, '&mut ')
+                && ($stmt->type_name === null || !$this->isRawPointerType($stmt->type_name))) {
                 $expr_type = $ref_type;
             }
             $type = $stmt->type_name ?? $expr_type;
@@ -647,7 +647,9 @@ class OwnershipChecker {
                     $expr_type = $this->exprType($stmt->value);
                     // exprType sees through a reference variable (auto-deref);
                     // returning a reference must see the reference itself.
-                    if (str_starts_with($expected, '&') && $expr_type !== $expected) {
+                    // Shared only: the back end passes a returned `&i32` as its
+                    // value, which a `&mut` caller could not write through.
+                    if (str_starts_with($expected, '&') && !str_starts_with($expected, '&mut ') && $expr_type !== $expected) {
                         $expr_type = $this->refAwareType($stmt->value);
                     } elseif (!str_starts_with($expected, '&') && !$this->isRawPointerType($expected)
                               && str_starts_with($this->refAwareType($stmt->value), '&')) {

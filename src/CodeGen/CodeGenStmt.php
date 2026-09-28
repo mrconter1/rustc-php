@@ -186,6 +186,11 @@ trait CodeGenStmt {
                         $field_off = $sd['field_offsets'][$f['name']];
                         $this->asm->store(X86::R9, $field_off, X86::RAX);
                     }
+                } elseif ($this->scalar_ref_return) {
+                    $saved = $this->in_ref_return;
+                    $this->in_ref_return = true;
+                    $this->generateReturnedValue($stmt->value);
+                    $this->in_ref_return = $saved;
                 } else {
                     $this->generateExpr($stmt->value);
                 }
