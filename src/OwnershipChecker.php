@@ -972,6 +972,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
             // Arguments are evaluated left to right and passed by value, so
             // `f(s, s)` uses `s` after moving it.
             $param_types = array_column($this->func_sigs[$expr->name]['params'] ?? [], 'type');
+            $this->checkNoUseWhileMutablyBorrowed($expr->args);
             foreach ($expr->args as $i => $arg) {
                 $this->expectType($arg, $param_types[$i] ?? null);
                 $this->checkExpr($arg);
@@ -1034,6 +1035,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
 
         if ($expr instanceof MethodCallNode) {
+            $this->checkNoUseWhileMutablyBorrowed($expr->args);
             $this->checkExpr($expr->receiver);
             foreach ($expr->args as $arg) {
                 $this->checkExpr($arg);
@@ -1117,6 +1119,35 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 $this->expectType($last, $type);
             }
         }
+    }
+
+    // rustc E0503: `f(&mut x, x + 1)`. Arguments are evaluated left to right,
+    // and a variable mutably borrowed by one argument stays borrowed for the
+    // call, so a later argument may not use it. (Found by tools/diff-fuzz.php.)
+    private function checkNoUseWhileMutablyBorrowed(array $args): void {
+        $borrowed = [];
+        foreach ($args as $arg) {
+            foreach ($borrowed as $name => $line) {
+                if ($this->mentions($arg, $name)) {
+                    throw new RuntimeException("Cannot use '$name' because it was mutably borrowed" . $this->loc($arg));
+                }
+            }
+            if ($arg instanceof BorrowNode && $arg->mutable && $arg->operand instanceof IdentNode) {
+                $borrowed[$arg->operand->name] = $arg->line;
+            }
+        }
+    }
+
+    private function mentions(mixed $node, string $name): bool {
+        if ($node instanceof IdentNode) return $node->name === $name;
+        if (is_object($node)) {
+            foreach (get_object_vars($node) as $v) if ($this->mentions($v, $name)) return true;
+            return false;
+        }
+        if (is_array($node)) {
+            foreach ($node as $v) if ($this->mentions($v, $name)) return true;
+        }
+        return false;
     }
 
     // rustc E0133: reading or writing through a raw pointer is only allowed
