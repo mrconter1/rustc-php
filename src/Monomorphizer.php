@@ -553,6 +553,8 @@ class Monomorphizer {
                 if ($concrete !== null) {
                     $map[$bare] = $concrete;
                 }
+            } elseif ($concrete !== null && str_starts_with($bare, '(')) {
+                $this->unifyTuple($bare, $concrete, $fn->type_params, $map);
             } elseif ($concrete !== null && str_contains($bare, '<')) {
                 $inner = $this->extractGenericArg($bare);
                 if ($inner !== null) {
@@ -570,6 +572,19 @@ class Monomorphizer {
         }
         if (count($map) !== count($fn->type_params)) return null;
         return $map;
+    }
+
+    // (T,(U,bool)) against (i32,(u8,bool)) binds T and U.
+    private function unifyTuple(string $pattern, string $concrete, array $type_params, array &$map): void {
+        if (in_array($pattern, $type_params, true)) {
+            $map[$pattern] = $concrete;
+            return;
+        }
+        if (!str_starts_with($pattern, '(') || !str_starts_with($concrete, '(')) return;
+        $ps = $this->tupleElementTypes($pattern);
+        $cs = $this->tupleElementTypes($concrete);
+        if ($ps === null || $cs === null || count($ps) !== count($cs)) return;
+        foreach ($ps as $i => $p) $this->unifyTuple($p, $cs[$i], $type_params, $map);
     }
 
     private function getConcreteTypeArgs(string $concrete): ?array {

@@ -448,6 +448,7 @@
             "alloc/global.rs",
             "async_iter/mod.rs",
             "bool.rs",
+            "future/mod.rs",
             "internal_macros.rs",
             "iter/mod.rs",
             "iter/sources.rs",

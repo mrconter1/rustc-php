@@ -206,7 +206,9 @@ class Lowering {
     private function typeParamNames(array $generics): array {
         $names = [];
         foreach ($generics as $g) {
-            if ($g['k'] !== 'TypeParam') throw self::unsupported('A lifetime or const generic parameter');
+            // Lifetimes are erased: the back end has no borrow regions.
+            if ($g['k'] === 'LifetimeParam') continue;
+            if ($g['k'] !== 'TypeParam') throw self::unsupported('A const generic parameter');
             $names[] = $g['name'];
         }
         return $names;
@@ -216,8 +218,9 @@ class Lowering {
     private function typeBounds(array $generics): array {
         $bounds = [];
         foreach ($generics as $g) {
-            if (!$g['bounds']) continue;
+            if ($g['k'] === 'LifetimeParam' || !$g['bounds']) continue;
             foreach ($g['bounds'] as $bnd) {
+                if ($bnd['k'] === 'LifetimeBound') continue; // T: 'a
                 if ($bnd['k'] !== 'TraitBound' || $bnd['maybe'] || count($bnd['path']['segs']) !== 1 || isset($bnd['path']['segs'][0]['args'])) {
                     throw self::unsupported('This trait bound');
                 }
@@ -251,16 +254,16 @@ class Lowering {
                 $out = [];
                 foreach ($segs as $s) {
                     $name = $s['name'];
-                    if (isset($s['args'])) {
+                    $args = array_values(array_filter($s['args'] ?? [], fn($a) => $a['k'] !== 'LifetimeArg'));
+                    if ($args) {
                         $name .= '<' . implode(',', array_map(fn($a) => $a['k'] === 'TypeArg' ? $this->type($a['type'])
-                            : throw self::unsupported('A non-type generic argument'), $s['args'])) . '>';
+                            : throw self::unsupported('A non-type generic argument'), $args)) . '>';
                     }
                     if (isset($s['fn_args'])) throw self::unsupported('Fn(..) type sugar outside impl');
                     $out[] = $name;
                 }
                 return implode('::', $out);
             case 'RefType':
-                if ($t['lifetime'] !== null) throw self::unsupported('A lifetime');
                 return ($t['mut'] ? '&mut ' : '&') . $this->type($t['type']);
             case 'PtrType':   return ($t['mut'] ? '*mut ' : '*const ') . $this->type($t['type']);
             case 'TupleType':

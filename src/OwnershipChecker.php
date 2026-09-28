@@ -422,6 +422,11 @@ class OwnershipChecker {
             $this->checkExpr($stmt->value);
 
             $expr_type = $this->exprType($stmt->value);
+            // `let r = x;` with `x: &T` binds a reference (exprType derefs).
+            $ref_type = $this->refAwareType($stmt->value);
+            if (str_starts_with($ref_type, '&') && ($stmt->type_name === null || str_starts_with($stmt->type_name, '&'))) {
+                $expr_type = $ref_type;
+            }
             $type = $stmt->type_name ?? $expr_type;
 
             if ($stmt->type_name !== null && $stmt->type_name !== $expr_type && !$this->integerTypesCompatible($stmt->type_name, $expr_type)) {
@@ -639,6 +644,11 @@ class OwnershipChecker {
 
                 if ($expected !== null) {
                     $expr_type = $this->exprType($stmt->value);
+                    // exprType sees through a reference variable (auto-deref);
+                    // returning a reference must see the reference itself.
+                    if (str_starts_with($expected, '&') && $expr_type !== $expected) {
+                        $expr_type = $this->refAwareType($stmt->value);
+                    }
                     if ($expr_type !== $expected && !$this->integerTypesCompatible($expected, $expr_type)) {
                         throw new RuntimeException(
                             "Type mismatch: expected return type '$expected', got '$expr_type'" . $this->loc($stmt) . ""
@@ -1285,6 +1295,24 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
             return true;
         }
         return $type === '()';
+    }
+
+    // The type of an expression that may be a reference variable, keeping its
+    // `&`: `x` with `x: &i32` is `&i32` here (exprType says `i32`). Looks
+    // through the tails of if / if let / match.
+    private function refAwareType(mixed $expr): string {
+        if ($expr instanceof IdentNode && isset($this->vars[$expr->name])) return $this->vars[$expr->name]['type'];
+        $tails = [];
+        if ($expr instanceof IfNode || $expr instanceof IfLetNode) $tails = [$expr->then_body, $expr->else_body ?? []];
+        if ($expr instanceof MatchNode) $tails = array_map(fn($arm) => $arm->body, $expr->arms);
+        $types = [];
+        foreach ($tails as $body) {
+            $last = $body ? end($body) : null;
+            if ($last instanceof ReturnNode && $last->is_tail && $last->value !== null) $types[] = $this->refAwareType($last->value);
+        }
+        $types = array_unique($types);
+        if (count($types) === 1) return $types[0];
+        return $this->exprType($expr);
     }
 
     private function exprType(mixed $expr): string {
