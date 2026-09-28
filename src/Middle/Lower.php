@@ -197,13 +197,16 @@ final class Lower {
         }
     }
 
-    public function lowerAll(?array &$errors = null): void {
-        if ($this->itemErrors) {
+    // $userOnly: only the program's own bodies now; the prelude crate's (real
+    // core) are lowered when code generation reaches them (ensureBody).
+    public function lowerAll(?array &$errors = null, bool $userOnly = false): void {
+        if ($this->itemErrors && !$userOnly) {
             if ($errors === null) throw new RustError(reset($this->itemErrors));
             $errors += $this->itemErrors;
         }
         if ($errors !== null) $this->checkItems($errors);
         foreach ($this->r->all as $d) {
+            if ($userOnly && Resolver::crateRoot($d) !== $this->r->root) continue;
             if (($d->kind === 'fn' && $d->syn['body'] !== null) || ($this->isConstItem($d) && $d->syn['value'] !== null)) {
                 try {
                     $this->closureBodies = [];
@@ -219,6 +222,21 @@ final class Lower {
                 }
             }
         }
+    }
+
+    // The body of $d, lowering it now if it was left for later.
+    public function ensureBody(Def $d): Body {
+        if (isset($this->bodies[$d->id])) return $this->bodies[$d->id];
+        $this->closureBodies = [];
+        $this->pendingChecks = [];
+        try {
+            $body = $this->lowerFn($d);
+            $this->bodies[$d->id] = $body;
+            (new MoveCheck($body, $d->name))->check();
+        } catch (RustError $e) {
+            throw new RustError($e->getMessage() . " (in `" . ($d->path() ?: $d->name) . "`, needed by the program)");
+        }
+        return $body;
     }
 
     public function main(): Def {
@@ -255,7 +273,10 @@ final class Lower {
         // names in a signature resolve where the item is declared
         $env = ['params' => $params, 'consts' => $consts ?? [], 'self' => null, 'infer' => null, 'scope' => $d->scope()];
         foreach ($chain as $x) {
-            if ($x->kind === 'impl') $env['self'] = $this->implSelf[$x->id] ?? $this->lowerTy($x->syn['self'], $env);
+            if ($x->kind === 'impl') {
+                $env['self'] = $this->implSelf[$x->id] ?? $this->lowerTy($x->syn['self'], $env);
+                $env['impl'] = $x;
+            }
             if ($x->kind === 'trait') $env['self'] = $this->selfParam($x);
         }
         return $env;
@@ -399,6 +420,12 @@ final class Lower {
         $segs = $path['segs'];
         if (count($segs) === 2 && !$path['global'] && !isset($segs[0]['args'])) {
             $first = $segs[0]['name'];
+            // inside a trait impl, `Self::Name` is this impl's `type Name = ..`
+            $im = $env['impl'] ?? null;
+            if ($first === 'Self' && $im !== null && ($im->assoc[$segs[1]['name']] ?? null)?->kind === 'type'
+                && ($im->assoc[$segs[1]['name']]->syn['type'] ?? null) !== null) {
+                return $this->lowerTy($im->assoc[$segs[1]['name']]->syn['type'], $env);
+            }
             if ($first === 'Self' && $env['self'] !== null) return $this->assocType($env['self'], $segs[1]['name'], $env, $node);
             if (isset($env['params'][$first])) return $this->assocType($env['params'][$first], $segs[1]['name'], $env, $node);
         }
@@ -928,6 +955,13 @@ final class Lower {
     private function coerce(array $op, Ty $want, ?array $node): array {
         $got = $this->inf->shallow($this->opTy($op));
         $w = $this->inf->shallow($want);
+        // a `&mut` place given where a reference or pointer is expected is
+        // reborrowed (`&mut *r`), not moved: `r` stays usable afterwards
+        if ($got instanceof TyRef && $got->mut && $op[0] !== 'const' && ($w instanceof TyRef || $w instanceof TyPtr)) {
+            $rb = $this->temp($got);
+            $this->assign($rb, ['ref', true, $op[1]->project('deref', null, $got->inner)]);
+            $op = ['move', $rb];
+        }
         if ($got instanceof TyNever) return ['use', $op];
         if ($got instanceof TyRef && $w instanceof TyRef && (!$w->mut || $got->mut)) {
             // deref coercion: &String to &str, &Box<T> to &T, &&T to &T
@@ -1341,7 +1375,8 @@ final class Lower {
         if ($res === null && count($names) === 2) {
             // a primitive type's associated item (`i32::MAX`, `u8::from_str_radix`)
             $prim = $this->primitiveTy($names[0]);
-            if ($prim !== null && $this->r->lookupScoped($names[0], 'types', $this->scopeDef) === null) {
+            $shadow = $this->r->lookupScoped($names[0], 'types', $this->scopeDef);
+            if ($prim !== null && ($shadow === null || $shadow->kind === 'mod')) { // core's `mod u32` does not hide the type
                 return $this->assocValue($prim, $segs[1], $node);
             }
         }
@@ -1973,6 +2008,8 @@ final class Lower {
             $toS instanceof TyPtr => $from instanceof TyPtr || $from instanceof TyRef || $from instanceof TyInt || $from instanceof TyFnDef
                 || ($from instanceof TyInfer && $from->int && $this->inf->unify($from, Ty::int('usize'))),
             $toS instanceof TyFnPtr => $from instanceof TyFnDef || $from instanceof TyFnPtr,
+            // `x as _`: the target comes from the context (checked no further)
+            $toS instanceof TyInfer => true,
             default => $this->inf->probe(fn() => $this->inf->unify($from, $toS)),
         };
         if (!$ok) throw $this->err('non-primitive cast: `' . $this->inf->deep($from) . '` as `' . $this->inf->deep($toS) . '`', $e);
@@ -2861,6 +2898,18 @@ final class Lower {
         foreach ($this->traitsByMethod[$name] ?? [] as $tr) {
             if (!$ok($tr->assoc[$name])) continue;
             $targs = array_map(fn() => $this->inf->fresh(), $this->ownParams($tr));
+            if ($targs) {
+                // a trait with parameters (`TryFrom<U>`): which impl applies
+                // depends on the arguments, so only check one can, and let the
+                // call's argument types pick it (resolved at code generation)
+                $exists = false;
+                $this->inf->probe(function () use ($tr, $t, $targs, &$exists) {
+                    $exists = $this->selectImpl($tr, $t, $targs, $this->inf) !== null;
+                    return false;
+                });
+                if ($exists) return [$tr->assoc[$name], [$t, ...$targs], $t];
+                continue;
+            }
             $sel = $this->selectImpl($tr, $t, $targs, $this->inf);
             if ($sel === null) continue;
             [$im, $implArgs] = $sel;

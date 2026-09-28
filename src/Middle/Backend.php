@@ -185,7 +185,8 @@ final class Backend {
 
     private function fn(Def $def, array $args, int $label): void {
         $a = $this->a;
-        $body = $this->lower->bodies[$def->id] ?? throw $this->ice("no body for `{$def->name}`");
+        $body = $this->lower->bodies[$def->id] ?? (($def->syn['body'] ?? null) !== null || ($def->syn['value'] ?? null) !== null
+            ? $this->lower->ensureBody($def) : throw new RustError("`{$def->path()}` has no body (an intrinsic or foreign function the new pipeline does not implement yet)"));
         $this->body = $body;
         $this->map = [];
         foreach ($body->generics as $i => $p) $this->map[$p->owner . ':' . $p->index] = $args[$i];
@@ -677,6 +678,12 @@ final class Backend {
                 throw $this->ice("calling a value of type `$ft`");
             }
         }
+        // core's panic entry points (panic_fmt, panic, panic_bounds_check, ...)
+        // end in the `panic_impl` hook std provides: without std, our panic
+        if ($callee[0] === 'fn' && $this->isCorePanic($callee[1])) {
+            $this->panic('panicked in ' . $callee[1]->name);
+            return;
+        }
         $sizes = [];
         $total = 0;
         foreach ($ops as $op) {
@@ -731,7 +738,129 @@ final class Backend {
 
     private function intrinsicCall(string $name, array $ops, Place $dest, array $targs): void {
         $a = $this->a;
+        // core's arithmetic intrinsics
+        $arith = ['wrapping_add' => '+', 'wrapping_sub' => '-', 'wrapping_mul' => '*', 'unchecked_add' => '+',
+                  'unchecked_sub' => '-', 'unchecked_mul' => '*', 'unchecked_div' => '/', 'unchecked_rem' => '%',
+                  'unchecked_shl' => '<<', 'unchecked_shr' => '>>', 'exact_div' => '/'];
+        if (isset($arith[$name])) {
+            $t = $this->opTy($ops[0]);
+            $op = $arith[$name];
+            $this->load($ops[1]);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->load($ops[0]);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::RCX);
+            switch ($op) {
+                case '+': $a->add(Asm::RAX, Asm::RCX); break;
+                case '-': $a->sub(Asm::RAX, Asm::RCX); break;
+                case '*': $a->imul(Asm::RAX, Asm::RCX); break;
+                case '/': case '%':
+                    if ($this->signed($t)) { $a->cqo(); $a->idiv(Asm::RCX); } else { $a->movImm(Asm::RDX, 0); $a->div(Asm::RCX); }
+                    if ($op === '%') $a->movRR(Asm::RAX, Asm::RDX);
+                    break;
+                case '<<': $a->shiftCl(4, Asm::RAX); break;
+                case '>>': $a->shiftCl($this->signed($t) ? 7 : 5, Asm::RAX); break;
+            }
+            $this->storeResult($dest);
+            return;
+        }
+        $overflowing = ['add_with_overflow' => '+', 'sub_with_overflow' => '-', 'mul_with_overflow' => '*'];
+        if (isset($overflowing[$name])) {
+            // (T, bool): the wrapped result and whether it overflowed
+            $t = $this->opTy($ops[0]);
+            $size = $this->layout($t)->size;
+            $this->load($ops[1]);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->load($ops[0]);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::RCX);
+            match ($overflowing[$name]) { '+' => $a->add(Asm::RAX, Asm::RCX), '-' => $a->sub(Asm::RAX, Asm::RCX), '*' => $a->imul(Asm::RAX, Asm::RCX) };
+            if ($size === 8) {
+                $a->setcc($this->signed($t) ? Asm::O : Asm::B, Asm::RDX);
+            } else {
+                $a->extendInto(Asm::R8, Asm::RAX, $size, $this->signed($t));
+                $a->cmp(Asm::R8, Asm::RAX);
+                $a->setcc(Asm::NE, Asm::RDX);
+            }
+            $lay = $this->layout($this->placeTy($dest));
+            $a->push(Asm::RAX);
+            $a->push(Asm::RDX);
+            $this->addr($dest);
+            $a->movRR(Asm::RDI, Asm::RAX);
+            $a->pop(Asm::RDX);
+            $a->pop(Asm::RAX);
+            $a->store(Asm::RDI, $lay->fields[0], Asm::RAX, $size);
+            $a->store(Asm::RDI, $lay->fields[1], Asm::RDX, 1);
+            return;
+        }
         switch ($name) {
+            case 'assume':
+            case 'forget':
+                return;
+            case 'likely':
+            case 'unlikely':
+            case 'black_box':
+            case 'transmute':
+            case 'transmute_unchecked':
+                // the value itself (transmute: the same bytes as another type)
+                $a->lea(Asm::RAX, Asm::RSP, 0);
+                $this->addr($dest);
+                $a->push(Asm::RAX);
+                $a->push(Asm::RAX);
+                $this->copyTo($ops[0], $this->opTy($ops[0]));
+                $a->addImm(Asm::RSP, 16);
+                return;
+            case 'min_align_of':
+            case 'pref_align_of':
+                $a->movImm(Asm::RAX, $this->layout($targs[0])->align);
+                $this->storeResult($dest);
+                return;
+            case 'needs_drop':
+                $a->movImm(Asm::RAX, 0);
+                $this->storeResult($dest);
+                return;
+            case 'abort':
+                $a->movImm(Asm::RDI, 134);
+                $a->movImm(Asm::RAX, 60);
+                $a->syscall();
+                return;
+            case 'unreachable':
+                $a->ud2();
+                return;
+            case 'copy_nonoverlapping':
+            case 'copy':
+                // (src, dst, count) of T
+                $size = $this->layout($targs[0])->size;
+                $this->load($ops[2]);
+                $a->imulImm(Asm::RAX, Asm::RAX, $size);
+                $a->push(Asm::RAX);
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->load($ops[0], Asm::RSI);
+                $a->pop(Asm::RDI);
+                $a->pop(Asm::RCX);
+                $a->repMovsb();
+                return;
+            case 'ctpop': case 'ctlz': case 'ctlz_nonzero': case 'cttz': case 'cttz_nonzero':
+            case 'bswap': case 'bitreverse':
+                $this->bitIntrinsic($name, $ops[0], $dest);
+                return;
+            case 'rotate_left': case 'rotate_right':
+                $this->rotate($name === 'rotate_left', $ops, $dest);
+                return;
+            case 'saturating_add': case 'saturating_sub':
+                $this->saturating($name === 'saturating_add', $ops, $dest);
+                return;
+            case 'format_args':
+                // only consumed by core's panic functions, which are replaced
+                // by our panic (see call()); nothing to build yet
+                return;
+            case 'const_eval_select':
+                // (args tuple, compile-time fn, run-time fn): call the run-time one
+                $this->constEvalSelect($ops, $dest, $targs);
+                return;
             case 'rt_alloc':
                 $this->load($ops[0], Asm::RDI);
                 $a->call($this->rt('alloc'));
@@ -816,6 +945,7 @@ final class Backend {
                 $a->movImm(Asm::RAX, 60);
                 $a->syscall();
                 return;
+            case 'read_via_copy':      // core::intrinsics: *p by bitwise copy
             case 'std_bitcopy':
                 // (r: &T) -> T: a bitwise copy of *r
                 $size = $this->layout($this->placeTy($dest))->size;
@@ -830,6 +960,7 @@ final class Backend {
                 $a->movImm(Asm::RCX, $size);
                 $a->repMovsb();
                 return;
+            case 'write_via_move':     // core::intrinsics: *p = v, no drop
             case 'std_bitwrite':
                 // (p: *mut T, v: T): *p = v without dropping the old value
                 $this->load($ops[0], Asm::RAX);
@@ -840,6 +971,185 @@ final class Backend {
                 return;
         }
         throw new RustError("Unknown intrinsic `$name`");
+    }
+
+    // RAX = the operand zero-extended to its width; returns [bits, signed].
+    private function loadUnsigned(array $op): array {
+        $t = $this->opTy($op);
+        $size = $this->layout($t)->size;
+        $this->load($op);
+        $this->a->extend(Asm::RAX, $size, false);
+        return [$size * 8, $this->signed($t)];
+    }
+
+    // RAX >>= 1 (logical) / RAX <<= 1, keeping RCX.
+    private function shift1(bool $left, int $reg = Asm::RAX): void {
+        $a = $this->a;
+        $a->push(Asm::RCX);
+        $a->movImm(Asm::RCX, 1);
+        $a->shiftCl($left ? 4 : 5, $reg);
+        $a->pop(Asm::RCX);
+    }
+
+    private function bitIntrinsic(string $name, array $op, Place $dest): void {
+        $a = $this->a;
+        [$bits] = $this->loadUnsigned($op);
+        $loop = $a->label();
+        $done = $a->label();
+        switch ($name) {
+            case 'ctpop':
+                $a->movImm(Asm::RCX, 0);
+                $a->bind($loop);
+                $a->test(Asm::RAX, Asm::RAX);
+                $a->jcc(Asm::E, $done);
+                $a->movRR(Asm::RDX, Asm::RAX);
+                $a->andImm(Asm::RDX, 1);
+                $a->add(Asm::RCX, Asm::RDX);
+                $this->shift1(false);
+                $a->jmp($loop);
+                $a->bind($done);
+                $a->movRR(Asm::RAX, Asm::RCX);
+                break;
+            case 'ctlz': case 'ctlz_nonzero':
+                // bits minus the position just above the highest one
+                $a->movImm(Asm::RCX, $bits);
+                $a->bind($loop);
+                $a->test(Asm::RAX, Asm::RAX);
+                $a->jcc(Asm::E, $done);
+                $this->shift1(false);
+                $a->subImm(Asm::RCX, 1);
+                $a->jmp($loop);
+                $a->bind($done);
+                $a->movRR(Asm::RAX, Asm::RCX);
+                break;
+            case 'cttz': case 'cttz_nonzero':
+                $zero = $a->label();
+                $a->movImm(Asm::RCX, 0);
+                $a->test(Asm::RAX, Asm::RAX);
+                $a->jcc(Asm::E, $zero);
+                $a->bind($loop);
+                $a->movRR(Asm::RDX, Asm::RAX);
+                $a->andImm(Asm::RDX, 1);
+                $a->test(Asm::RDX, Asm::RDX);
+                $a->jcc(Asm::NE, $done);
+                $this->shift1(false);
+                $a->addImm(Asm::RCX, 1);
+                $a->jmp($loop);
+                $a->bind($zero);
+                $a->movImm(Asm::RCX, $bits);
+                $a->bind($done);
+                $a->movRR(Asm::RAX, Asm::RCX);
+                break;
+            case 'bswap': case 'bitreverse':
+                // move the value out unit by unit (bytes, or bits) in reverse
+                $unit = $name === 'bswap' ? 8 : 1;
+                $a->movImm(Asm::RDX, 0);
+                for ($i = 0; $i < intdiv($bits, $unit); $i++) {
+                    $a->push(Asm::RCX);
+                    $a->movImm(Asm::RCX, $unit);
+                    $a->shiftCl(4, Asm::RDX);
+                    $a->pop(Asm::RCX);
+                    $a->movRR(Asm::R8, Asm::RAX);
+                    $a->andImm(Asm::R8, (1 << $unit) - 1);
+                    $a->or(Asm::RDX, Asm::R8);
+                    $a->push(Asm::RCX);
+                    $a->movImm(Asm::RCX, $unit);
+                    $a->shiftCl(5, Asm::RAX);
+                    $a->pop(Asm::RCX);
+                }
+                $a->movRR(Asm::RAX, Asm::RDX);
+                break;
+        }
+        $this->storeResult($dest);
+    }
+
+    private function rotate(bool $left, array $ops, Place $dest): void {
+        $a = $this->a;
+        $this->load($ops[1]);
+        $a->push(Asm::RAX);
+        $a->push(Asm::RAX);
+        [$bits] = $this->loadUnsigned($ops[0]);
+        $a->pop(Asm::RCX);
+        $a->pop(Asm::RCX);
+        $a->andImm(Asm::RCX, $bits - 1);
+        // (x << n) | (x >> (bits - n)) within the width (or the mirror image)
+        $a->movRR(Asm::RDX, Asm::RAX);
+        $a->shiftCl($left ? 4 : 5, Asm::RAX);
+        $a->movImm(Asm::R8, $bits);
+        $a->sub(Asm::R8, Asm::RCX);
+        $a->movRR(Asm::RCX, Asm::R8);
+        $skip = $a->label();
+        $a->cmpImm(Asm::RCX, $bits);
+        $a->jcc(Asm::E, $skip); // n = 0: nothing wraps round
+        $a->shiftCl($left ? 5 : 4, Asm::RDX);
+        $a->or(Asm::RAX, Asm::RDX);
+        $a->bind($skip);
+        $this->storeResult($dest);
+    }
+
+    private function saturating(bool $add, array $ops, Place $dest): void {
+        $a = $this->a;
+        $t = $this->opTy($ops[0]);
+        $size = $this->layout($t)->size;
+        $signed = $this->signed($t);
+        $this->load($ops[1]);
+        $a->push(Asm::RAX);
+        $a->push(Asm::RAX);
+        $this->load($ops[0]);
+        $a->pop(Asm::RCX);
+        $a->pop(Asm::RCX);
+        $bits = $size * 8;
+        $max = $signed ? ($bits === 64 ? PHP_INT_MAX : (1 << ($bits - 1)) - 1) : ($bits === 64 ? -1 : (1 << $bits) - 1);
+        $min = $signed ? ($bits === 64 ? PHP_INT_MIN : -(1 << ($bits - 1))) : 0;
+        $ok = $a->label();
+        $done = $a->label();
+        $add ? $a->add(Asm::RAX, Asm::RCX) : $a->sub(Asm::RAX, Asm::RCX);
+        if ($size === 8) {
+            $a->jcc($signed ? Asm::NO : Asm::AE, $ok);
+        } else {
+            $a->extendInto(Asm::R8, Asm::RAX, $size, $signed);
+            $a->cmp(Asm::R8, Asm::RAX);
+            $a->jcc(Asm::E, $ok);
+        }
+        // overflowed: to the bound in the direction of the operation (for
+        // signed, the sign of the second operand decides)
+        if ($signed) {
+            $neg = $a->label();
+            $a->test(Asm::RCX, Asm::RCX);
+            $a->jcc($add ? Asm::S : Asm::NS, $neg);
+            $a->movImm(Asm::RAX, $max);
+            $a->jmp($done);
+            $a->bind($neg);
+            $a->movImm(Asm::RAX, $min);
+        } else {
+            $a->movImm(Asm::RAX, $add ? $max : $min);
+        }
+        $a->jmp($done);
+        $a->bind($ok);
+        $a->bind($done);
+        $this->storeResult($dest);
+    }
+
+    private function isCorePanic(Def $d): bool {
+        $m = $d->parent;
+        if ($m === null || $m->kind !== 'mod' || $m->name !== 'panicking' || $m->parent?->parent !== null) return false;
+        $ret = $d->syn['ret'] ?? null;
+        return $ret !== null && $ret['k'] === 'NeverType';
+    }
+
+    // const_eval_select::<ARG, F, G, RET>(arg, f, g): g(arg.0, arg.1, ...).
+    private function constEvalSelect(array $ops, Place $dest, array $targs): void {
+        $argTy = $targs[0];
+        $g = $targs[2];
+        if (!$argTy instanceof TyTuple) throw $this->ice('const_eval_select arguments are not a tuple');
+        $argPlace = $ops[0][0] === 'const' ? throw $this->ice('const_eval_select on a constant') : $ops[0][1];
+        $callOps = [];
+        foreach ($argTy->elems as $i => $et) $callOps[] = ['copy', $argPlace->project('field', $i, $et)];
+        if ($g instanceof TyFnDef) {
+            $this->call([$g->def->parent?->kind === 'trait' ? 'method' : 'fn', $g->def, $g->args], $callOps, $dest);
+            return;
+        }
+        throw new RustError("const_eval_select with a `$g` is not supported yet");
     }
 
     // A &str operand's pointer and length into two registers.

@@ -123,7 +123,7 @@ final class Resolver {
                 return;
             case 'ExternCrate':
                 // `extern crate self as core;` names this crate
-                if ($item['name'] === 'self' && $item['alias'] !== null) $this->externPrelude[$item['alias']] = $this->root;
+                if ($item['name'] === 'self' && $item['alias'] !== null) $this->externPrelude[$item['alias']] = self::crateRoot($module);
                 return;
             case 'Fn':
                 $f = $this->newDef('fn', $item['name'], $module, $item);
@@ -186,6 +186,8 @@ final class Resolver {
                 return;
             case 'ExternBlock':
                 foreach ($item['items'] as $ei) {
+                    // functions of `extern "rust-intrinsic"` blocks are compiler intrinsics
+                    if ($ei['k'] === 'Fn' && $item['abi'] === 'rust-intrinsic') $ei['attr_names'][] = 'rustc_intrinsic';
                     if ($ei['k'] === 'Fn') $module->values[$ei['name']] = $this->newDef('fn', $ei['name'], $module, $ei);
                     if ($ei['k'] === 'Static') $module->values[$ei['name']] = $this->newDef('static', $ei['name'], $module, $ei);
                 }
@@ -340,7 +342,10 @@ final class Resolver {
     // (`crate`, `self`, `super`, `::`), or looks the first name up in scope.
     private function startOfPath(array &$path, Def $from, string $ns): ?Def {
         $first = array_shift($path);
-        if ($first === '' || $first === 'crate') return $this->root;
+        // `crate::` is the root of the crate the path is written in (the
+        // program's, or core's when core is compiled along)
+        if ($first === 'crate') return self::crateRoot($from);
+        if ($first === '') return $this->root;
         if ($first === 'self') return $from->module();
         if ($first === 'super') {
             $d = $from->module()->parent?->module();
@@ -351,6 +356,11 @@ final class Resolver {
         if (in_array($first, ['core', 'std', 'alloc'], true) && $this->prelude !== null
             && $this->lookupScoped($first, 'types', $from) === null) return $this->prelude;
         return $this->lookupScoped($first, $path ? 'types' : $ns, $from);
+    }
+
+    public static function crateRoot(Def $d): Def {
+        while ($d->parent !== null) $d = $d->parent;
+        return $d;
     }
 
     // ---- lookup ------------------------------------------------------------------

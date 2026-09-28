@@ -19,8 +19,12 @@ require_once __DIR__ . '/Backend.php';
 // old one.
 final class Pipeline {
     public static function compile(string $input, string $output, bool $dumpMir = false): void {
-        [$r, $lower] = self::front($input);
-        $lower->lowerAll();
+        $withCore = (bool)getenv('RUSTC_PHP_CORE');
+        [$r, $lower] = self::front($input, $withCore);
+        // with core compiled along, core's own unresolved imports only matter
+        // if the program reaches the code that needs them
+        $noErrors = null;
+        $lower->lowerAll($noErrors, $withCore);
         $main = $lower->main();
         if ($dumpMir) {
             foreach ($lower->bodies as $b) {
@@ -61,10 +65,19 @@ final class Pipeline {
         $crate = (new SynParser($tokens))->parseFile();
         self::annotate($crate, $tokens);
 
-        // #![no_core]: the crate defines its own lang items; no prelude
+        // #![no_core]: the crate defines its own lang items; no prelude.
+        // RUSTC_PHP_CORE=<core/src/lib.rs>: the real core instead of our prelude.
         $prelude = null;
         $preludeTokens = [];
-        if (!self::hasInnerAttr($crate, $tokens, 'no_core')) {
+        $core = getenv('RUSTC_PHP_CORE');
+        if ($core && !self::hasInnerAttr($crate, $tokens, 'no_core')) {
+            $cx = new CrateExpander();
+            $cx->load($core);
+            $cx->expandAll();
+            $preludeTokens = [...$cx->expandedTokens(realpath($core)), new Token('EOF', null, 0, 0)];
+            $prelude = (new SynParser($preludeTokens))->parseFile();
+            self::annotate($prelude, $preludeTokens);
+        } elseif (!self::hasInnerAttr($crate, $tokens, 'no_core')) {
             $preludeTokens = (new Lexer(file_get_contents(__DIR__ . '/prelude.rs')))->tokenize();
             $prelude = (new SynParser($preludeTokens))->parseFile();
             self::annotate($prelude, $preludeTokens);
