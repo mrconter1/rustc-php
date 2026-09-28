@@ -1853,6 +1853,11 @@ final class Lower {
             if ($a[0] === 'const') $this->inf->unify($from, $toS);
         }
         $from = $this->inf->shallow($this->opTy($a));
+        // `r as *const _`: the pointee is the reference's (or pointer's) target
+        if ($toS instanceof TyPtr && ($from instanceof TyRef || $from instanceof TyPtr)) {
+            $ti = $this->inf->shallow($toS->inner);
+            if ($ti instanceof TyInfer) $this->inf->unify($ti, $from->inner);
+        }
         $ok = match (true) {
             $toS instanceof TyInt => $from instanceof TyInt || $from instanceof TyBool || $from instanceof TyChar
                 || ($from instanceof TyInfer && $from->int) || $from instanceof TyPtr
@@ -2577,6 +2582,7 @@ final class Lower {
         }
         $dest = $this->temp($ret);
         $next = $this->body->newBlock();
+        $this->inferFromBounds($d, $args);
         $this->checkBounds($d, $args, $e);
         $callee = match (true) {
             $this->isIntrinsic($d) => ['intrinsic', $d->name, $args],
@@ -3049,6 +3055,56 @@ final class Lower {
         $implArgs = array_map(fn($a) => $inf->deep($a), $implArgs);
         if (isset($im->assoc[$fn->name])) return [$im->assoc[$fn->name], [...$implArgs, ...$fnArgs]];
         return [$fn, $args];
+    }
+
+    // What a callee's bounds say about its generic arguments, as rustc's
+    // obligations do: `F: FnOnce<A, Output = R>` fixes R from F, and an Fn
+    // bound on a fn item / closure / fn pointer unifies its signature with the
+    // bound's argument tuple.
+    private function inferFromBounds(Def $d, array $args): void {
+        $params = $this->allParams($d);
+        $map = null;
+        foreach ($params as $i => $prm) {
+            if ($prm->index === -1) continue;
+            $bounds = $this->boundsOf($prm);
+            if (!$bounds) continue;
+            $map ??= $this->argMap($d, $args);
+            $arg = $this->inf->shallow($args[$i]);
+            foreach ($bounds as $b) {
+                [$tr, $targs] = $b;
+                $eqs = $b[2] ?? [];
+                $targs = array_map(fn($a) => Ty::subst($a, $map), $targs);
+                $lang = $tr->syn['lang'] ?? null;
+                if (in_array($lang, ['fn', 'fn_mut', 'fn_once'], true) && isset($targs[0])) {
+                    $sig = $this->callableSig($arg);
+                    if ($sig !== null) {
+                        $this->inf->probe(fn() => $this->inf->unify($targs[0], Ty::tuple($sig[0])));
+                        if (isset($eqs['Output'])) $this->inf->probe(fn() => $this->inf->unify(Ty::subst($eqs['Output'], $map), $sig[1]));
+                        continue;
+                    }
+                }
+                if ($arg instanceof TyInfer) continue;
+                foreach ($eqs as $name => $ty) {
+                    $proj = $this->normalize(Ty::proj($tr, $arg, $targs, $name), $this->inf);
+                    if (!$proj instanceof TyProj) $this->inf->probe(fn() => $this->inf->unify(Ty::subst($ty, $map), $proj));
+                }
+            }
+        }
+    }
+
+    // [param types, return type] of something callable, or null.
+    private function callableSig(Ty $t): ?array {
+        if ($t instanceof TyFnPtr) return [$t->params, $t->ret];
+        if ($t instanceof TyClosure && isset($this->closureSigs[$t->def->id])) {
+            $cs = $this->closureSigs[$t->def->id];
+            return [$cs['params'], $cs['ret']];
+        }
+        if ($t instanceof TyFnDef) {
+            $sig = $this->sig($t->def);
+            $map = $this->argMap($t->def, $t->args);
+            return [array_map(fn($x) => Ty::subst($x, $map), $sig['params']), Ty::subst($sig['ret'], $map)];
+        }
+        return null;
     }
 
     // After a call to a generic function: its arguments must satisfy the
