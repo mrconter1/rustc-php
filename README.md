@@ -128,6 +128,19 @@ Test cases live in `tests/cases/` organized into `fundamentals/valid/`, `fundame
 // error: Use of moved value
 ```
 
+## Progress towards compiling `core`
+
+The long-term target is Rust's own `core` library, pinned to release 1.74.0 (a release mrustc also compiles, so there is a reference to compare with). The harness runs every `core` source file through each compiler stage and reports how many get through:
+
+```
+bash tools/fetch-core.sh              # once: downloads core into corpus/ (git-ignored)
+php tools/core-progress.php           # report; exits 1 if a file that passed before now fails
+php tools/core-progress.php --update  # record the current result as the new baseline
+php tools/core-progress.php -v        # list every failing file with its error
+```
+
+The report groups failures by error, most common first, so the top line is the change that unblocks the most files. `tests/core-baseline.json` records which files passed each stage; commit it with `--update` whenever the numbers go up.
+
 ## What's not yet implemented
 
 Roughly in order of impact:

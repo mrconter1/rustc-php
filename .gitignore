@@ -1,4 +1,5 @@
 test_out
 test_out_*
 tests/.last-failed
+corpus/
 main
