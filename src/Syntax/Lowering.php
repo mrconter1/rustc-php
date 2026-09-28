@@ -21,6 +21,10 @@ class Lowering {
     private array $assoc_consts = [];  // type => [name => top-level const name]
     private array $extra_consts = [];  // ConstItemNodes made from associated consts
     private ?string $self_type = null; // inside an impl, for `Self::X`
+    private array $unit_structs = [];  // name => true, for `struct S;`
+    private array $fn_names = [];      // top-level fn names, to hoist nested fns safely
+    private array $hoisted_fns = [];   // fns declared inside fn bodies, moved to the top level
+    private const UNIT_FIELD = '__unit';
 
     public function __construct(array $extra_struct_names = [], array $extra_enum_names = []) {
         $this->struct_names = $extra_struct_names;
@@ -36,6 +40,8 @@ class Lowering {
         foreach ($file['items'] as $item) {
             if ($item['k'] === 'Struct') $this->struct_names[] = $item['name'];
             if ($item['k'] === 'Struct' && !empty($item['tuple'])) $this->tuple_structs[$item['name']] = count($item['tuple']);
+            if ($item['k'] === 'Struct' && !empty($item['unit'])) $this->unit_structs[$item['name']] = true;
+            if ($item['k'] === 'Fn') $this->fn_names[$item['name']] = true;
             if ($item['k'] === 'Enum') $this->enum_names[] = $item['name'];
         }
         $this->collectAssocConsts($file['items']);
@@ -56,7 +62,9 @@ class Lowering {
                         $fields = [];
                         foreach ($item['tuple'] as $i => $f) $fields[] = ['name' => (string)$i, 'type' => $this->type($f['type']), 'pub' => $f['vis'] !== null];
                     } elseif (!isset($item['fields'])) {
-                        throw self::unsupported('A unit struct', $l);
+                        // struct S; gets one hidden field: the back end keeps
+                        // every struct at least one slot wide.
+                        $fields = [['name' => self::UNIT_FIELD, 'type' => 'i32', 'pub' => false]];
                     } else {
                         $fields = array_map(fn($f) => ['name' => $f['name'], 'type' => $this->type($f['type']), 'pub' => $f['vis'] !== null], $item['fields']);
                     }
@@ -108,7 +116,7 @@ class Lowering {
                     throw self::unsupported("A {$item['k']} item", $l);
             }
         }
-        return new ProgramNode($b['functions'], $b['structs'], $b['impls'], $b['enums'], $b['mods'], $b['uses'],
+        return new ProgramNode([...$b['functions'], ...$this->hoisted_fns], $b['structs'], $b['impls'], $b['enums'], $b['mods'], $b['uses'],
                                $b['traits'], [...$b['consts'], ...$this->extra_consts], $b['statics']);
     }
 
@@ -235,6 +243,11 @@ class Lowering {
         switch ($t['k']) {
             case 'PathType':
                 $segs = $t['path']['segs'];
+                // `Self` inside an impl is the implemented type.
+                if (count($segs) === 1 && $segs[0]['name'] === 'Self' && !isset($segs[0]['args'])) {
+                    if ($this->self_type === null) throw self::unsupported('`Self` outside an impl');
+                    return $this->self_type;
+                }
                 $out = [];
                 foreach ($segs as $s) {
                     $name = $s['name'];
@@ -335,6 +348,21 @@ class Lowering {
                 return [new ExprStmtNode($value, $value->line ?? $l)];
             case 'ItemStmt':
                 if (in_array($s['item']['k'], ['MacroRules', 'Macro2'], true)) return []; // expanded already
+                if ($s['item']['k'] === 'Fn' && !$s['item']['generics']) {
+                    // A fn inside a fn cannot capture anything, so it can live at
+                    // the top level, as long as the name is free there.
+                    $name = $s['item']['name'];
+                    if (isset($this->fn_names[$name])) throw self::unsupported("A nested fn named like another fn ($name)", $l);
+                    $this->fn_names[$name] = true;
+                    $saved = [$this->return_type, $this->self_type];
+                    $this->self_type = null;
+                    try {
+                        $this->hoisted_fns[] = $this->fn($s['item'], false);
+                    } finally {
+                        [$this->return_type, $this->self_type] = $saved;
+                    }
+                    return [];
+                }
                 throw self::unsupported('An item inside a function', $l);
         }
         throw self::unsupported("The statement {$s['k']}", $l);
@@ -462,8 +490,11 @@ class Lowering {
             case 'Cast':
                 return new CastNode($this->expr($e['expr']), $this->type($e['type']), $l);
             case 'Range':
-                if ($e['lo'] === null || $e['hi'] === null || $e['inclusive']) throw self::unsupported('This range form', $l);
-                return new RangeNode($this->expr($e['lo']), $this->expr($e['hi']), $l);
+                if ($e['lo'] === null || $e['hi'] === null) throw self::unsupported('This range form', $l);
+                $hi = $this->expr($e['hi']);
+                // a..=b iterates like a..b+1 for the integer ranges supported here
+                if ($e['inclusive']) $hi = new BinaryOpNode($hi, '+', new IntLitNode(1, $l), $l);
+                return new RangeNode($this->expr($e['lo']), $hi, $l);
             case 'StructLit':
                 if ($e['base'] !== null) throw self::unsupported('Struct update syntax', $l);
                 $name = $this->pathName($e['path']);
@@ -530,7 +561,9 @@ class Lowering {
     private function pathName(array $path): string {
         if ($path['k'] !== 'Path' || $path['global']) throw self::unsupported('This path');
         foreach ($path['segs'] as $s) if (isset($s['args'])) throw self::unsupported('Generic arguments here');
-        return implode('::', array_column($path['segs'], 'name'));
+        $names = array_column($path['segs'], 'name');
+        if ($names[0] === 'Self' && $this->self_type !== null) $names[0] = $this->self_type;
+        return implode('::', $names);
     }
 
     // A path used as a value or called: variables, functions, enum variants
@@ -549,6 +582,9 @@ class Lowering {
             $prelude = ['Some' => 'Option', 'None' => 'Option', 'Ok' => 'Result', 'Err' => 'Result'];
             if (isset($prelude[$name]) && ($name === 'None') !== $called) {
                 return new EnumVariantNode($prelude[$name], $name, $called ? $lowered() : [], $l);
+            }
+            if (!$called && isset($this->unit_structs[$name])) {
+                return new StructLitNode($name, [['name' => self::UNIT_FIELD, 'value' => new IntLitNode(0, $l)]], $l);
             }
             if ($called && isset($this->tuple_structs[$name])) {
                 // S(a, b) builds the struct with fields "0" and "1".
@@ -571,6 +607,7 @@ class Lowering {
                 return new IdentNode($this->assoc_consts[$owner][$b['name']], $l);
             }
             $enum = $a['name'];
+            if ($enum === 'Self' && $this->self_type !== null) $enum = $this->self_type;
             if (isset($a['args'])) {
                 if (!in_array($enum, ['Option', 'Result'], true)) throw self::unsupported('Generic arguments here', $l);
                 $enum .= '<' . implode(',', array_map(fn($x) => $this->type($x['type']), $a['args'])) . '>';
