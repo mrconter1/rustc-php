@@ -19,7 +19,9 @@
 const VERSION       = '1.74.0';
 // roundtrip: print the parsed AST back to Rust and parse it again; the two
 // ASTs must match (see src/AstPrinter.php).
-const STAGES        = ['lex', 'parse', 'roundtrip'];
+// syntax: the full-grammar parser (src/Syntax/SynParser.php). parse: the older
+// parser that feeds the back end and only covers what can be compiled.
+const STAGES        = ['lex', 'syntax', 'parse', 'roundtrip'];
 const FILE_TIME_SEC = 30;
 
 $root     = dirname(__DIR__);
@@ -39,6 +41,7 @@ require_once "$root/src/X86.php";
 require_once "$root/src/CodeGen/CodeGen.php";
 require_once "$root/src/Elf.php";
 require_once "$root/src/AstPrinter.php";
+require_once "$root/src/Syntax/SynParser.php";
 
 set_error_handler(function (int $level, string $message, string $file, int $line): bool {
     if (!(error_reporting() & $level)) return false;
@@ -237,6 +240,12 @@ function checkFile(string $core_src, string $rel): array {
         $tokens = (new Lexer($source))->tokenize();
         $result['ms']['lex'] = (hrtime(true) - $t) / 1e6;
         $result['passed'][] = 'lex';
+
+        $stage = 'syntax';
+        $t     = hrtime(true);
+        (new SynParser($tokens))->parseFile();
+        $result['ms']['syntax'] = (hrtime(true) - $t) / 1e6;
+        $result['passed'][] = 'syntax';
 
         $stage = 'parse';
         $t     = hrtime(true);

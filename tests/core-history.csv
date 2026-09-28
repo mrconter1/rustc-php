@@ -1,3 +1,4 @@
-date,commit,version,files,lex,parse,roundtrip,lex_lines_per_s,parse_lines_per_s,roundtrip_lines_per_s,peak_mb
-2026-09-28,31f9850,1.74.0,219,55,3,3,187467,1981073,1242770,1.1
-2026-09-28,80dbc92,1.74.0,219,219,3,3,69128,1425452,937185,4.5
+date,commit,version,files,lex,syntax,parse,roundtrip,lex_lines_per_s,syntax_lines_per_s,parse_lines_per_s,roundtrip_lines_per_s,peak_mb
+2026-09-28,31f9850,1.74.0,219,55,,3,3,187467,,1981073,1242770,1.1
+2026-09-28,80dbc92,1.74.0,219,219,,3,3,69128,,1425452,937185,4.5
+2026-09-28,98bea4d,1.74.0,219,219,219,3,3,83843,181205,1449896,961180,11

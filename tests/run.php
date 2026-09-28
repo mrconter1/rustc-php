@@ -76,6 +76,7 @@ require_once __DIR__ . '/ExprFuzz.php';
 require_once __DIR__ . '/TestHeader.php';
 
 require_once __DIR__ . '/LexerCases.php';
+require_once __DIR__ . '/SyntaxChecks.php';
 
 // Fixed seed so a failure reproduces; raise the count to search harder.
 const FUZZ_SEED  = 1;
@@ -86,6 +87,8 @@ function builtinTests(): array {
     return [
         'fuzz/expressions' => fn() => (new ExprFuzz(FUZZ_SEED))->run(FUZZ_COUNT),
         'lexer/cases'      => fn() => LexerCases::run(),
+        'syntax/suite'      => fn() => SyntaxChecks::suite(__DIR__ . '/cases'),
+        'syntax/precedence' => fn() => SyntaxChecks::precedence(FUZZ_SEED, FUZZ_COUNT),
     ];
 }
 

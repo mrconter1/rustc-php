@@ -20,16 +20,7 @@ class ExprFuzz {
 
     // Returns true, or a description of the first expression that failed.
     public function run(int $count): string|true {
-        mt_srand($this->seed);
-        for ($i = 0; $i < $count; $i++) {
-            $expr = mt_rand(0, 9) === 0
-                ? new RangeNode($this->expr(3), $this->expr(3), 1)
-                : $this->expr(4);
-            $this->spreadUnsafe($expr, false);
-            $program = new ProgramNode([
-                new FunctionNode('main', [], null, [new LetNode('x', null, $expr, false, 1)], 1),
-            ]);
-            $printed = (new AstPrinter())->print($program);
+        foreach ($this->samples($count) as $i => [$program, $printed]) {
             try {
                 $again = (new Parser((new Lexer($printed))->tokenize()))->parse();
             } catch (Throwable $e) {
@@ -41,6 +32,23 @@ class ExprFuzz {
             }
         }
         return true;
+    }
+
+    // The random programs, each `fn main() { let x = <expr>; }`, with their
+    // printed source: yields $i => [ProgramNode, string]. Also used to check
+    // the full-grammar parser (tests/SyntaxChecks.php).
+    public function samples(int $count): iterable {
+        mt_srand($this->seed);
+        for ($i = 0; $i < $count; $i++) {
+            $expr = mt_rand(0, 9) === 0
+                ? new RangeNode($this->expr(3), $this->expr(3), 1)
+                : $this->expr(4);
+            $this->spreadUnsafe($expr, false);
+            $program = new ProgramNode([
+                new FunctionNode('main', [], null, [new LetNode('x', null, $expr, false, 1)], 1),
+            ]);
+            yield $i => [$program, (new AstPrinter())->print($program)];
+        }
     }
 
     private function expr(int $depth): mixed {
