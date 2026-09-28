@@ -49,7 +49,11 @@ final class Infer {
                     $this->projDepth--;
                 }
             }
-            // an unknowable projection only equals itself or a variable
+            // an unknowable projection equals the same projection (part by part) or a variable
+            if ($a instanceof TyProj && $b instanceof TyProj && $a->trait === $b->trait && $a->name === $b->name
+                && count($a->args) === count($b->args)) {
+                return $this->unifyAll($a->children(), $b->children());
+            }
             if ($a instanceof TyInfer) return $this->bind($a, $b);
             if ($b instanceof TyInfer) return $this->bind($b, $a);
             return false;

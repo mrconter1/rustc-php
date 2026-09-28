@@ -711,6 +711,22 @@ final class Lower {
             }
         }
         if ($got instanceof TyFnDef && $w instanceof TyFnPtr) return ['cast', $op, $w];
+        // &T / &mut T to *const T / *mut T, *mut T to *const T, &mut [T; N] to &mut [T]
+        if ($w instanceof TyPtr && ($got instanceof TyRef || $got instanceof TyPtr) && (!$w->mut || $got->mut)) {
+            $gi = $this->inf->shallow($got->inner);
+            $wi = $this->inf->shallow($w->inner);
+            if ($gi instanceof TyArray && $wi instanceof TySlice) $this->unifyOrFail($wi->elem, $gi->elem, $node);
+            else $this->unifyOrFail($wi, $gi, $node);
+            return ['cast', $op, $w];
+        }
+        if ($w instanceof TyRef && $got instanceof TyRef && $w->mut && $got->mut) {
+            $gi = $this->inf->shallow($got->inner);
+            $wi = $this->inf->shallow($w->inner);
+            if ($gi instanceof TyArray && $wi instanceof TySlice) {
+                $this->unifyOrFail($wi->elem, $gi->elem, $node);
+                return ['cast', $op, $w];
+            }
+        }
         $this->unifyOrFail($want, $got, $node);
         return ['use', $op];
     }
@@ -846,7 +862,9 @@ final class Lower {
                     return ['copy', $t];
                 }
                 $inner = $expect !== null && ($x = $this->inf->shallow($expect)) instanceof TyRef ? $x->inner : null;
+                $this->wantMut = $e['mut'];
                 $p = $this->placeOrTemp($e['expr'], $inner);
+                $this->wantMut = false;
                 $t = $this->temp(Ty::ref($this->body->placeTy($p), $e['mut']));
                 $this->assign($t, ['ref', $e['mut'], $p]);
                 return $this->use($t);
@@ -900,6 +918,8 @@ final class Lower {
                 return $this->use($t);
             case 'MacroExpr': return $this->macro($e['mac'], $e, $expect);
             case 'Closure': return $this->closure($e, $expect);
+            case 'Range': return $this->rangeExpr($e, $expect);
+            case 'Try': return $this->tryExpr($e);
         }
         throw $this->err("The expression {$e['k']} is not supported by the new pipeline yet", $e);
     }
@@ -1266,9 +1286,27 @@ final class Lower {
                 if ($t instanceof TyInfer) throw $this->err('type annotations needed', $e);
                 throw $this->err("no field `{$e['name']}` on type `" . $this->inf->deep($t) . "`", $e);
             case 'Index':
+                $mutUse = $this->wantMut;
+                $this->wantMut = false;
                 $p = $this->autoderef($this->placeOrTemp($e['expr'], null));
                 $t = $this->inf->shallow($this->body->placeTy($p));
-                $idx = $this->expr($e['index'], Ty::int('usize'));
+                $idx = $this->expr($e['index']);
+                $it = $this->inf->shallow($this->opTy($idx));
+                $builtin = ($t instanceof TyArray || $t instanceof TySlice)
+                    && ($it === Ty::int('usize') || ($it instanceof TyInfer && $it->int));
+                if (!$builtin) {
+                    // `a[i]` is `*Index::index(&a, i)` (`*IndexMut::index_mut(&mut a, i)` when written to)
+                    $lang = $mutUse ? 'index_mut' : 'index';
+                    $trait = $this->r->langItems[$lang] ?? null;
+                    $fn = $trait?->assoc[$lang] ?? null;
+                    if ($fn !== null) {
+                        $r = $this->temp(Ty::ref($this->body->placeTy($p), $mutUse));
+                        $this->assign($r, ['ref', $mutUse, $p]);
+                        $res = $this->traitCall($fn, [$this->body->placeTy($p), $this->opTy($idx)], [[$mutUse ? 'move' : 'copy', $r], $this->operandOf($idx)], $e);
+                        $rt = $this->inf->shallow($this->opTy($res));
+                        if ($rt instanceof TyRef) return $this->opPlace($res)->project('deref', null, $rt->inner);
+                    }
+                }
                 $this->unifyOrFail(Ty::int('usize'), $this->opTy($idx), $e['index']);
                 $il = $this->temp(Ty::int('usize'));
                 $this->assign($il, ['use', $idx]);
@@ -1285,6 +1323,10 @@ final class Lower {
         $this->assign($t, ['use', $op]);
         return $t;
     }
+
+    // Set while lowering a place that is written to or `&mut`-borrowed, so
+    // indexing picks IndexMut.
+    private bool $wantMut = false;
 
     private function placeOrTemp(array $e, ?Ty $expect): Place {
         if (in_array($e['k'], ['PathExpr', 'Field', 'Index', 'Paren'], true) || ($e['k'] === 'Unary' && $e['op'] === '*')) {
@@ -1536,7 +1578,9 @@ final class Lower {
     }
 
     private function assignExpr(array $e): array {
+        $this->wantMut = true;
         $p = $this->place($e['lhs']);
+        $this->wantMut = false;
         $pt = $this->body->placeTy($p);
         if ($e['op'] === '=') {
             $op = $this->expr($e['rhs'], $pt);
@@ -1741,8 +1785,15 @@ final class Lower {
         return ['const', Ty::never(), null];
     }
 
-    // `for x in a..b` / `a..=b` over integers; other iterators need traits.
+    // `for pat in iter { body }` is, as in rustc,
+    //   let mut it = IntoIterator::into_iter(iter);
+    //   loop { match Iterator::next(&mut it) { None => break, Some(x) => { let pat = x; body } } }
+    // With no such lang items (our prelude), only integer ranges.
     private function forExpr(array $e): array {
+        $into = $this->r->langItems['into_iter'] ?? null;
+        $next = $this->r->langItems['next'] ?? null;
+        $some = $this->r->langItems['Some'] ?? null;
+        if ($into !== null && $next !== null && $some !== null) return $this->forIterator($e, $into, $next, $some);
         $it = $e['iter'];
         while ($it['k'] === 'Paren') $it = $it['expr'];
         if ($it['k'] !== 'Range' || $it['lo'] === null || $it['hi'] === null) {
@@ -1802,6 +1853,147 @@ final class Lower {
         $this->bb = $exit;
         $this->dead = false;
         return $this->unit();
+    }
+
+    private function forIterator(array $e, Def $into, Def $next, Def $some): array {
+        $iter = $this->expr($e['iter']);
+        $it = $this->traitCall($into, [$this->opTy($iter)], [$iter], $e);
+        $itTy = $this->opTy($it);
+        $itPlace = new Place($this->body->newLocal($itTy, null, true));
+        $this->assign($itPlace, ['use', $it]);
+        $head = $this->gotoNew();
+        $exit = $this->body->newBlock();
+        $r = $this->temp(Ty::ref($itTy, true));
+        $this->assign($r, ['ref', true, $itPlace]);
+        $opt = $this->opPlace($this->traitCall($next, [$itTy], [['move', $r]], $e));
+        $optTy = $this->inf->shallow($this->body->placeTy($opt));
+        if (!$optTy instanceof TyAdt) throw $this->err('`Iterator::next` must return an Option (type annotations needed)', $e);
+        $disc = $this->temp(Ty::int('isize'));
+        $this->assign($disc, ['discr', $opt]);
+        $isSome = $this->temp(Ty::bool());
+        $this->assign($isSome, ['bin', '==', ['copy', $disc], ['const', Ty::int('isize'), $some->index]]);
+        $body = $this->body->newBlock();
+        $this->term(['switch', ['copy', $isSome], [[0, $exit]], $body]);
+        $this->bb = $body;
+        $itemTy = $this->fieldTy($optTy->def, $some->fields[0], $optTy->args);
+        $x = $opt->project('downcast', $some->index, $optTy)->project('field', 0, $itemTy);
+        $this->scopes[] = [];
+        $this->bindIrrefutable($e['pat'], $x, $itemTy);
+        $this->loops[] = [$e['label'], $exit, $head, null];
+        $this->block($e['body'], Ty::unit());
+        array_pop($this->loops);
+        array_pop($this->scopes);
+        if (!$this->dead) $this->term(['goto', $head]);
+        $this->bb = $exit;
+        $this->dead = false;
+        return $this->unit();
+    }
+
+    // `a..b`, `a..`, `..b`, `..`, `..=b`: the Range* structs; `a..=b`:
+    // RangeInclusive::new(a, b).
+    private function rangeExpr(array $e, ?Ty $expect): array {
+        $lo = $e['lo'];
+        $hi = $e['hi'];
+        $name = match (true) {
+            $lo !== null && $hi !== null => $e['inclusive'] ? null : 'Range',
+            $lo !== null => 'RangeFrom',
+            $hi !== null => $e['inclusive'] ? 'RangeToInclusive' : 'RangeTo',
+            default => 'RangeFull',
+        };
+        if ($name === null) {
+            $new = $this->r->langItems['range_inclusive_new'] ?? throw $this->err('The expression Range is not supported by the new pipeline yet', $e);
+            $a = $this->operandOf($this->expr($lo));
+            $b = $this->operandOf($this->expr($hi, $this->opTy($a)));
+            $this->unifyOrFail($this->opTy($a), $this->opTy($b), $e);
+            $args = [$this->opTy($a)];
+            $sig = $this->sig($new);
+            $ret = Ty::subst($sig['ret'], $this->argMap($new, $args));
+            $dest = $this->temp($ret);
+            $nb = $this->body->newBlock();
+            $this->term(['call', ['fn', $new, $args], [$a, $b], $dest, $nb]);
+            $this->bb = $nb;
+            return $this->use($dest);
+        }
+        $d = $this->r->langItems[$name] ?? throw $this->err('The expression Range is not supported by the new pipeline yet', $e);
+        $elem = $this->inf->fresh();
+        $ops = [];
+        foreach (['lo' => $lo, 'hi' => $hi] as $k => $x) {
+            if ($x === null) continue;
+            $op = $this->expr($x, $elem);
+            $this->unifyOrFail($elem, $this->opTy($op), $x);
+            $t = $this->temp($elem);
+            $this->assign($t, ['use', $op]);
+            $ops[] = $this->use($t);
+        }
+        $ty = Ty::adt($d, $name === 'RangeFull' ? [] : [$elem]);
+        return $this->construct($ty, 0, $ops);
+    }
+
+    // `e?`: with core's lang items,
+    //   match Try::branch(e) { Continue(v) => v, Break(r) => return FromResidual::from_residual(r) }
+    // and on our prelude, directly for Option and Result.
+    private function tryExpr(array $e): array {
+        $branch = $this->r->langItems['branch'] ?? null;
+        $cont = $this->r->langItems['Continue'] ?? null;
+        $brk = $this->r->langItems['Break'] ?? null;
+        $from = $this->r->langItems['from_residual'] ?? null;
+        $retTy = $this->body->locals[0]->ty;
+        if ($branch === null || $cont === null || $brk === null || $from === null) return $this->tryPrelude($e, $retTy);
+        $v = $this->expr($e['expr']);
+        $ctl = $this->opPlace($this->traitCall($branch, [$this->opTy($v)], [$v], $e));
+        $ct = $this->inf->shallow($this->body->placeTy($ctl));
+        if (!$ct instanceof TyAdt) throw $this->err('type annotations needed for `?`', $e);
+        $disc = $this->temp(Ty::int('isize'));
+        $this->assign($disc, ['discr', $ctl]);
+        $isCont = $this->temp(Ty::bool());
+        $this->assign($isCont, ['bin', '==', ['copy', $disc], ['const', Ty::int('isize'), $cont->index]]);
+        $ok = $this->body->newBlock();
+        $bad = $this->body->newBlock();
+        $this->term(['switch', ['copy', $isCont], [[0, $bad]], $ok]);
+        $this->bb = $bad;
+        $resTy = $this->fieldTy($ct->def, $brk->fields[0], $ct->args);
+        $residual = $this->use($ctl->project('downcast', $brk->index, $ct)->project('field', 0, $resTy));
+        $trait = $from->parent;
+        $fromArgs = [$retTy, ...(count($this->ownParams($trait)) ? [$resTy] : [])];
+        $r = $this->traitCall($from, $fromArgs, [$residual], $e);
+        $this->coerceInto(new Place(0), $r, $retTy, $e);
+        $this->term(['return']);
+        $this->bb = $ok;
+        $valTy = $this->fieldTy($ct->def, $cont->fields[0], $ct->args);
+        return $this->use($ctl->project('downcast', $cont->index, $ct)->project('field', 0, $valTy));
+    }
+
+    private function tryPrelude(array $e, Ty $retTy): array {
+        $v = $this->placeOrTemp($e['expr'], null);
+        $t = $this->inf->shallow($this->body->placeTy($v));
+        if (!($this->isLang($t, 'Option') || $this->isLang($t, 'Result'))) {
+            throw $this->err('the `?` operator can only be applied to values of type `Option` or `Result`', $e);
+        }
+        $isOption = $this->isLang($t, 'Option');
+        $good = $t->def->variants[$isOption ? 1 : 0];   // Some / Ok
+        $badV = $t->def->variants[$isOption ? 0 : 1];   // None / Err
+        $disc = $this->temp(Ty::int('isize'));
+        $this->assign($disc, ['discr', $v]);
+        $isGood = $this->temp(Ty::bool());
+        $this->assign($isGood, ['bin', '==', ['copy', $disc], ['const', Ty::int('isize'), $good->index]]);
+        $ok = $this->body->newBlock();
+        $bad = $this->body->newBlock();
+        $this->term(['switch', ['copy', $isGood], [[0, $bad]], $ok]);
+        $this->bb = $bad;
+        $rt = $this->inf->shallow($retTy);
+        if (!$rt instanceof TyAdt || $rt->def !== $t->def) throw $this->err('the `?` operator can only be used in a function that returns `' . $t->def->name . '`', $e);
+        if ($isOption) {
+            $this->assign(new Place(0), ['agg', ['adt', $rt, $badV->index], []]);
+        } else {
+            $errTy = $this->fieldTy($t->def, $badV->fields[0], $t->args);
+            $this->unifyOrFail($rt->args[1], $errTy, $e); // no From conversion yet
+            $err = $this->use($v->project('downcast', $badV->index, $t)->project('field', 0, $errTy));
+            $this->assign(new Place(0), ['agg', ['adt', $rt, $badV->index], [$err]]);
+        }
+        $this->term(['return']);
+        $this->bb = $ok;
+        $valTy = $this->fieldTy($t->def, $good->fields[0], $t->args);
+        return $this->use($v->project('downcast', $good->index, $t)->project('field', 0, $valTy));
     }
 
     private function matchExpr(array $e, ?Ty $expect): array {
