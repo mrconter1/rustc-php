@@ -160,6 +160,12 @@ Deliberately not Rust. rustc must reject it.
 
 The run fails on any disagreement, and on any test rustc rejects that is not marked `nonstandard`.
 
+`tools/diff-fuzz.php` does the same for programs nobody wrote: it generates random valid programs (arithmetic, loops, `match`, closures, tuples, `&mut` parameters, `if let`, casts, generics, early returns, functions returning references, structs holding references, `&mut self` methods, shadowing, `loop`/`break`) and requires that our binary prints exactly what rustc's prints. It counts programs that both compilers reject, since those test nothing.
+
+```
+php tools/diff-fuzz.php [count] [seed]
+```
+
 To run everything that guards against regressions (suite, `core` harness, rustc oracle, macro expansion checks, random programs) in one go:
 
 ```
@@ -195,7 +201,7 @@ wsl bash tests/run-wsl.sh --macros
 
 This runs `tools/expand-core.php`, which expands every non-built-in macro invocation in `core` (8808, including the stdarch and portable-simd crates `core` includes) to output that parses in its position, and `tools/macro-oracle.php`, which expands the crates in `tests/macro_cases/` both here and with `rustc -Zunpretty=expanded` and compares the two as syntax trees.
 
-`tools/core-macro-oracle.php` does the same for the whole of `core`: our expansion (modules inlined, `#[cfg]`-removed code cut out) against rustc's 310k-line expansion, module by module and item by item. Currently 14,074 items are identical to rustc's, 1,693 more match by kind and name (they still hold built-in macros, which rustc expands and we do not), and none differ. It is part of `run-wsl.sh --all`.
+`tools/core-macro-oracle.php` does the same for the whole of `core`: our expansion (modules inlined, `#[cfg]`-removed code cut out) against rustc's 310k-line expansion, module by module and item by item. Currently 15,344 items are identical to rustc's, 423 more match by kind and name (they still hold built-in macros such as `asm!`, which rustc expands and we do not), and none differ. It is part of `run-wsl.sh --all`.
 
 `tests/core-baseline.json` records which files passed each stage; commit it with `--update` whenever the numbers go up. Each `--update` also appends a row to `tests/core-history.csv`.
 
@@ -212,5 +218,6 @@ Roughly in order of impact:
 
 The front end already parses all of these (it parses all of `core`); they stop at lowering with "not supported by the back end yet".
 7. Multi-format `println!` (only `"{}"` with one argument is supported)
-8. Lifetimes (borrow checker is simplified — no lifetime annotations)
+8. Lifetime checking: lifetime annotations are accepted and erased, but nothing checks them (a dangling reference is not rejected), and a function cannot return a `&mut` reference
 9. Additional signed integer types (`i8`, `i16`, `i64`, `i128`)
+10. Block expressions (`let v = { let z = 1; z + 1 };`)
