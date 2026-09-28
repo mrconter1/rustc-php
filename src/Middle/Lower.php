@@ -1181,6 +1181,7 @@ final class Lower {
             case 'Closure': return $this->closure($e, $expect);
             case 'Range': return $this->rangeExpr($e, $expect);
             case 'Try': return $this->tryExpr($e);
+            case 'TryBlock': return $this->tryBlock($e, $expect);
         }
         throw $this->err("The expression {$e['k']} is not supported by the new pipeline yet", $e);
     }
@@ -1935,6 +1936,16 @@ final class Lower {
             if ($a[0] === 'const') $this->inf->unify($from, $toS);
         }
         $from = $this->inf->shallow($this->opTy($a));
+        // `r as *const _`: if nothing else decides `_`, it is r's target
+        // (as a fallback at the end of the body, like rustc's cast check)
+        if ($toS instanceof TyPtr && ($from instanceof TyRef || $from instanceof TyPtr)
+            && $this->inf->shallow($toS->inner) instanceof TyInfer) {
+            $ti = $toS->inner;
+            $fi = $from->inner;
+            $this->pendingChecks[] = function () use ($ti, $fi) {
+                if ($this->inf->shallow($ti) instanceof TyInfer) $this->inf->unify($ti, $fi);
+            };
+        }
         $ok = match (true) {
             $toS instanceof TyInt => $from instanceof TyInt || $from instanceof TyBool || $from instanceof TyChar
                 || ($from instanceof TyInfer && $from->int) || $from instanceof TyPtr
@@ -2230,7 +2241,9 @@ final class Lower {
         $cont = $this->r->langItems['Continue'] ?? null;
         $brk = $this->r->langItems['Break'] ?? null;
         $from = $this->r->langItems['from_residual'] ?? null;
-        $retTy = $this->body->locals[0]->ty;
+        // inside `try { }` the residual goes to the block's result, not the function's
+        $tryCtx = $this->tryStack ? end($this->tryStack) : null;
+        $retTy = $tryCtx !== null ? $this->body->placeTy($tryCtx[1]) : $this->body->locals[0]->ty;
         if ($branch === null || $cont === null || $brk === null || $from === null) return $this->tryPrelude($e, $retTy);
         $v = $this->expr($e['expr']);
         $ctl = $this->opPlace($this->traitCall($branch, [$this->opTy($v)], [$v], $e));
@@ -2249,11 +2262,38 @@ final class Lower {
         $trait = $from->parent;
         $fromArgs = [$retTy, ...(count($this->ownParams($trait)) ? [$resTy] : [])];
         $r = $this->traitCall($from, $fromArgs, [$residual], $e);
-        $this->coerceInto(new Place(0), $r, $retTy, $e);
-        $this->term(['return']);
+        if ($tryCtx !== null) {
+            $this->coerceInto($tryCtx[1], $r, $retTy, $e);
+            $this->term(['goto', $tryCtx[0]]);
+        } else {
+            $this->coerceInto(new Place(0), $r, $retTy, $e);
+            $this->term(['return']);
+        }
         $this->bb = $ok;
         $valTy = $this->fieldTy($ct->def, $cont->fields[0], $ct->args);
         return $this->use($ctl->project('downcast', $cont->index, $ct)->project('field', 0, $valTy));
+    }
+
+    private array $tryStack = []; // [exit block, result place] of the enclosing `try { }` blocks
+
+    // `try { body }`: Try::from_output(body), with `?` inside ending the
+    // block with FromResidual::from_residual(r).
+    private function tryBlock(array $e, ?Ty $expect): array {
+        $fromOutput = $this->r->langItems['from_output'] ?? throw $this->err('`try` blocks need the `from_output` lang item', $e);
+        $ty = $expect ?? $this->inf->fresh();
+        $res = $this->temp($ty);
+        $exit = $this->body->newBlock();
+        $this->tryStack[] = [$exit, $res];
+        $v = $this->block($e['block'], null);
+        array_pop($this->tryStack);
+        if (!$this->dead) {
+            $w = $this->traitCall($fromOutput, [$ty], [$this->operandOf($v)], $e);
+            $this->coerceInto($res, $w, $ty, $e);
+            $this->term(['goto', $exit]);
+        }
+        $this->bb = $exit;
+        $this->dead = false;
+        return $this->use($res);
     }
 
     private function tryPrelude(array $e, Ty $retTy): array {
