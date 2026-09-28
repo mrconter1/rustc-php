@@ -75,6 +75,7 @@ final class ResolveError extends RuntimeException {}
 final class Resolver {
     public Def $root;
     public ?Def $prelude = null;
+    public ?Def $cratePrelude = null; // the target of the crate's #[prelude_import]
     public array $impls = [];        // every impl Def in the crate (and prelude)
     public array $blockScopes = [];  // block key => anonymous module Def
     public array $all = [];          // every Def, by id
@@ -92,9 +93,12 @@ final class Resolver {
         $this->resolveImports();
     }
 
+    public array $langItems = [];    // #[lang = "name"] => Def
+
     private function newDef(string $kind, string $name, ?Def $parent, ?array $syn = null): Def {
         $d = new Def($kind, $name, $parent, $syn);
         $this->all[$d->id] = $d;
+        if (isset($syn['lang'])) $this->langItems[$syn['lang']] ??= $d;
         return $d;
     }
 
@@ -112,7 +116,13 @@ final class Resolver {
                 $this->collectItems($m, $item['items'] ?? []);
                 return;
             case 'Use':
-                $this->collectUse($module, $item['tree'], []);
+                // #[prelude_import] use prelude::rust_2021::*; : visible in every module
+                $prelude = in_array('prelude_import', $item['attr_names'] ?? [], true);
+                $this->collectUse($module, $item['tree'], [], $prelude);
+                return;
+            case 'ExternCrate':
+                // `extern crate self as core;` names this crate
+                if ($item['name'] === 'self' && $item['alias'] !== null) $module->types[$item['alias']] = $this->root;
                 return;
             case 'Fn':
                 $f = $this->newDef('fn', $item['name'], $module, $item);
@@ -202,7 +212,7 @@ final class Resolver {
         return $item['derive_names'] ?? [];
     }
 
-    private function collectUse(Def $module, array $tree, array $prefix): void {
+    private function collectUse(Def $module, array $tree, array $prefix, bool $prelude = false): void {
         switch ($tree['k']) {
             case 'UsePath':
                 $path = [...$prefix, ...$tree['path']];
@@ -214,10 +224,10 @@ final class Resolver {
                 $module->imports[] = ['path' => $path, 'alias' => $tree['alias'] ?? $last, 'glob' => false];
                 return;
             case 'UseGlob':
-                $module->imports[] = ['path' => [...$prefix, ...$tree['path']], 'alias' => null, 'glob' => true];
+                $module->imports[] = ['path' => [...$prefix, ...$tree['path']], 'alias' => null, 'glob' => true, 'prelude' => $prelude];
                 return;
             case 'UseGroup':
-                foreach ($tree['trees'] as $t) $this->collectUse($module, $t, [...$prefix, ...$tree['path']]);
+                foreach ($tree['trees'] as $t) $this->collectUse($module, $t, [...$prefix, ...$tree['path']], $prelude);
                 return;
         }
     }
@@ -291,6 +301,7 @@ final class Resolver {
         if ($imp['glob']) {
             $target = $path ? $this->resolveModulePath($path, $m) : null;
             if ($target === null) return false;
+            if (!empty($imp['prelude'])) { $this->cratePrelude = $target; return true; }
             if (!in_array($target, $m->globs, true)) $m->globs[] = $target;
             return true;
         }
@@ -363,6 +374,10 @@ final class Resolver {
     public function lookupScoped(string $name, string $ns, Def $scope): ?Def {
         for ($d = $scope; $d !== null; $d = $d->kind === 'block' ? $d->parent : null) {
             $r = $this->lookupIn($d, $name, $ns);
+            if ($r !== null) return $r;
+        }
+        if ($this->cratePrelude !== null) {
+            $r = $this->lookupIn($this->cratePrelude, $name, $ns);
             if ($r !== null) return $r;
         }
         if ($this->prelude !== null && $scope->module() !== $this->prelude) {

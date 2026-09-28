@@ -96,7 +96,11 @@ final class Pipeline {
         if (isset($node['k'], $node['attrs']) && is_array($node['attrs'])) {
             $names = [];
             foreach ($node['attrs'] as $a) {
-                if (isset($a['from'])) $names[] = $tokens[$a['from'] + 1]->value ?? null;
+                if (!isset($a['from'])) continue;
+                $names[] = $tokens[$a['from'] + 1]->value ?? null;
+                if (($tokens[$a['from'] + 1]->value ?? null) === 'lang' && ($tokens[$a['from'] + 2]->type ?? null) === 'EQ') {
+                    $node['lang'] = $tokens[$a['from'] + 3]->value;
+                }
             }
             $node['attr_names'] = $names;
         }

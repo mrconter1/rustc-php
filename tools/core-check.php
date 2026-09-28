@@ -27,3 +27,15 @@ $verbose = in_array('-v', $argv, true);
 foreach (array_slice($groups, 0, $verbose ? 200 : 25, true) as $k => $ws) {
     printf("  %5d  %s   e.g. %s\n", count($ws), substr($k, 0, 110), $ws[0]);
 }
+
+// Baseline: the counts may only improve (tests/core-np-baseline.json).
+$baseline_path = dirname(__DIR__) . '/tests/core-np-baseline.json';
+$now = ['items' => $r['items'] ?? 0, 'bodies' => $r['bodies'], 'errors' => count($r['errors'])];
+$base = is_file($baseline_path) ? json_decode(file_get_contents($baseline_path), true) : null;
+if (in_array('--update', $argv, true)) {
+    file_put_contents($baseline_path, json_encode($now, JSON_PRETTY_PRINT) . "\n");
+    echo "Baseline written\n";
+} elseif ($base !== null && ($now['items'] < $base['items'] || $now['bodies'] < $base['bodies'])) {
+    printf("REGRESSED: %d items / %d bodies, baseline %d / %d\n", $now['items'], $now['bodies'], $base['items'], $base['bodies']);
+    exit(1);
+}

@@ -436,6 +436,12 @@ final class Lower {
         return $v;
     }
 
+    private function primitiveTy(string $n): ?Ty {
+        if (in_array($n, Ty::INT_NAMES, true)) return Ty::int($n);
+        if (in_array($n, Ty::FLOAT_NAMES, true)) return Ty::float($n);
+        return match ($n) { 'bool' => Ty::bool(), 'char' => Ty::char(), 'str' => Ty::str(), default => null };
+    }
+
     // Evaluates simple constant expressions (literals, arithmetic, other consts).
     private function constEval(array $e, Def $scope): mixed {
         switch ($e['k']) {
@@ -815,6 +821,9 @@ final class Lower {
             case 'Paren': return $this->expr($e['expr'], $expect);
             case 'Block': return $this->block($e, $expect);
             case 'Unsafe': return $this->block($e['block'], $expect);
+            // `const { .. }`: evaluated where it stands (rustc evaluates it at
+            // compile time; for type checking the difference does not show)
+            case 'ConstBlock': return $this->block($e['block'], $expect);
             case 'PathExpr': return $this->pathExpr($e, $expect);
             case 'Tuple':
                 $ops = [];
@@ -1031,8 +1040,14 @@ final class Lower {
             return $this->assocValue($this->env['params'][$names[0]], $segs[1], $node);
         }
         $res = $this->r->resolvePath($names, 'values', $this->scopeDef);
+        if ($res === null && count($names) === 2) {
+            // a primitive type's associated item (`i32::MAX`, `u8::from_str_radix`)
+            $prim = $this->primitiveTy($names[0]);
+            if ($prim !== null && $this->r->lookupScoped($names[0], 'types', $this->scopeDef) === null) {
+                return $this->assocValue($prim, $segs[1], $node);
+            }
+        }
         if ($res === null) {
-            // a primitive type's associated item (`i32::max`)
             throw $this->err('cannot find value `' . implode('::', $names) . '` in this scope', $node);
         }
         [$d, $rest] = $res;
@@ -2544,6 +2559,25 @@ final class Lower {
                 if ($inner) $this->formatArgs($inner, $node); // evaluated for their errors
                 $this->diverge(['panic', $name]);
                 return ['const', Ty::never(), null];
+            case 'format_args':
+            case 'format_args_nl':
+            case 'const_format_args':
+                // the arguments are type-checked (by reference); the value is a
+                // core::fmt::Arguments, built by an intrinsic
+                $pieces = $inner ? $this->formatArgs($inner, $node) : [];
+                $args = $this->r->langItems['format_arguments'] ?? null;
+                if ($args === null) throw $this->err('`format_args!` needs the `format_arguments` lang item', $node);
+                $ty = Ty::adt($args, []);
+                $dest = $this->temp($ty);
+                $next = $this->body->newBlock();
+                $ops = array_values(array_map(fn($p) => $p[0], array_filter($pieces, 'is_array')));
+                $this->term(['call', ['intrinsic', 'format_args', []], $ops, $dest, $next]);
+                $this->bb = $next;
+                return $this->use($dest);
+            case 'asm':
+            case 'global_asm':
+                // inline assembly is not checked or generated yet
+                return $this->unit();
             case 'assert':
                 $args = $this->splitArgs($inner);
                 $c = $this->expr($this->parseExpr($args[0], $node), Ty::bool());
