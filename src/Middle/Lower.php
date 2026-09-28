@@ -2617,6 +2617,11 @@ final class Lower {
         }
         $f = $this->expr($callee);
         $ft = $this->inf->shallow($this->opTy($f));
+        // `f(x)` with `f: &mut F` / `&F`: call what it points to
+        while ($ft instanceof TyRef) {
+            $f = $this->use($this->opPlace($f)->project('deref', null, $ft->inner));
+            $ft = $this->inf->shallow($ft->inner);
+        }
         if ($ft instanceof TyFnDef) return $this->callFn($ft->def, $ft->args, $e['args'], $e, $expect);
         if ($ft instanceof TyClosure) {
             $sig = $this->closureSigs[$ft->def->id];
