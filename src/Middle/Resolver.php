@@ -79,7 +79,10 @@ final class Resolver {
     public array $blockScopes = [];  // block key => anonymous module Def
     public array $all = [];          // every Def, by id
 
-    public function __construct(array $crate, ?array $prelude = null) {
+    // Unresolved imports: where => [messages]. Thrown unless $collect.
+    public array $errors = [];
+
+    public function __construct(array $crate, ?array $prelude = null, private bool $collect = false) {
         if ($prelude !== null) {
             $this->prelude = $this->newDef('mod', 'prelude', null, $prelude);
             $this->collectItems($this->prelude, $prelude['items']);
@@ -276,7 +279,10 @@ final class Resolver {
             $pending = $left;
         }
         foreach ($pending as [$m, $imp]) {
-            throw new ResolveError("Unresolved import `" . implode('::', $imp['path']) . "`");
+            $this->errors['use in ' . ($m->path() ?: 'crate')][] = "unresolved import `" . implode('::', $imp['path']) . "`";
+        }
+        if ($this->errors && !$this->collect) {
+            throw new ResolveError(reset($this->errors)[0]);
         }
     }
 

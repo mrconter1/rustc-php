@@ -193,7 +193,7 @@ final class Lower {
         }
         if ($errors !== null) $this->checkItems($errors);
         foreach ($this->r->all as $d) {
-            if ($d->kind === 'fn' && $d->syn['body'] !== null) {
+            if (($d->kind === 'fn' && $d->syn['body'] !== null) || ($this->isConstItem($d) && $d->syn['value'] !== null)) {
                 try {
                     $this->closureBodies = [];
                     $this->pendingChecks = [];
@@ -268,9 +268,20 @@ final class Lower {
         return [...$out, ...$this->ownParams($d)];
     }
 
+    // A const (or a static that is not `mut`): lowered once as a body of its
+    // own, and a use of it calls that body. (Inlining the expression at each
+    // use recursed forever on consts that refer to each other.)
+    private function isConstItem(Def $d): bool {
+        return $d->kind === 'const' || ($d->kind === 'static' && !$d->syn['mut']);
+    }
+
     private function sig(Def $f): array {
         if (isset($this->sigs[$f->id])) return $this->sigs[$f->id];
         $env = $this->envFor($f);
+        if ($this->isConstItem($f)) {
+            if ($f->syn['type'] === null) throw $this->err('missing type for `const` item', $f->syn);
+            return $this->sigs[$f->id] = ['params' => [], 'ret' => $this->lowerTy($f->syn['type'], $env), 'self' => null, 'env' => $env];
+        }
         $params = [];
         $selfKind = null;
         foreach ($f->syn['params'] as $p) {
@@ -291,7 +302,21 @@ final class Lower {
 
     // ---- types from syntax ---------------------------------------------------------------
 
+    private int $tyDepth = 0;
+
     public function lowerTy(array $t, array $env): Ty {
+        if (++$this->tyDepth > 150) {
+            $this->tyDepth = 0;
+            throw $this->err('type lowering does not terminate (a cycle through bounds or associated types) at ' . ($t['k'] ?? '?'), $t);
+        }
+        try {
+            return $this->lowerTyInner($t, $env);
+        } finally {
+            $this->tyDepth--;
+        }
+    }
+
+    private function lowerTyInner(array $t, array $env): Ty {
         switch ($t['k']) {
             case 'ParenType': return $this->lowerTy($t['type'], $env);
             case 'NeverType': return Ty::never();
@@ -473,7 +498,7 @@ final class Lower {
         $this->body->newLocal($sig['ret'], 'return');
         $this->bb = $this->body->newBlock();
         $patterned = [];
-        foreach ($f->syn['params'] as $i => $p) {
+        foreach ($f->syn['params'] ?? [] as $i => $p) {
             $ty = $sig['params'][$i];
             if ($p['k'] === 'SelfParam') {
                 $l = $this->body->newLocal($ty, 'self', $p['mut'] && !$p['ref']);
@@ -488,9 +513,9 @@ final class Lower {
             $this->body->argCount++;
         }
         foreach ($patterned as [$pat, $l, $ty]) $this->bindIrrefutable($pat, new Place($l), $ty);
-        $v = $this->block($f->syn['body'], $sig['ret']);
+        $v = $this->isConstItem($f) ? $this->expr($f->syn['value'], $sig['ret']) : $this->block($f->syn['body'], $sig['ret']);
         if (!$this->dead) {
-            $this->coerceInto(new Place(0), $v, $sig['ret'], $f->syn['body']);
+            $this->coerceInto(new Place(0), $v, $sig['ret'], $f->syn['body'] ?? $f->syn['value']);
             $this->term(['return']);
         }
         $this->finish();
@@ -970,14 +995,10 @@ final class Lower {
             case 'fn':
                 return ['const', Ty::fnDef($d, $args), null];
             case 'const':
-                $ty = $this->lowerTy($d->syn['type'], ['params' => [], 'self' => $selfTy, 'infer' => null, 'scope' => $d->scope()]);
-                $saved = $this->scopeDef;
-                $this->scopeDef = $d->scope();
-                $op = $this->expr($d->syn['value'], $ty);
-                $this->scopeDef = $saved;
-                $t = $this->temp($ty);
-                $this->coerceInto($t, $op, $ty, $node);
-                return $this->use($t);
+            case 'static':
+                if ($d->kind === 'static' && $d->syn['mut']) throw $this->err('`static mut` is not supported by the new pipeline yet', $node);
+                if ($d->syn['value'] === null && $d->parent?->kind !== 'trait') throw $this->err("`{$d->name}` has no value", $node);
+                return $this->callFn($d, $args, [], $node, null);
             case 'struct':
                 if ($d->shape === 'unit') return $this->construct(Ty::adt($d, $args), 0, []);
                 if ($d->shape === 'tuple') return ['const', $this->ctorFnTy($d, $args), ['ctor', $d]];
@@ -2029,7 +2050,7 @@ final class Lower {
 
     // Functions of the prelude declared `extern "rust-intrinsic"`.
     private function isIntrinsic(Def $d): bool {
-        if ($d->syn['body'] !== null || $d->parent?->kind === 'trait') return false;
+        if ($d->kind !== 'fn' || $d->syn['body'] !== null || $d->parent?->kind === 'trait') return false;
         return $d->parent === $this->r->prelude || in_array('rustc_intrinsic', $d->syn['attr_names'] ?? [], true);
     }
 
@@ -2151,6 +2172,16 @@ final class Lower {
     // self type is concrete, or a `T: Trait<Name = X>` bound for a
     // parameter; otherwise the projection itself.
     public function normalize(TyProj $p, Infer $inf): Ty {
+        if ($this->solveDepth >= 32) { $this->overflows++; return $p; }
+        $this->solveDepth++;
+        try {
+            return $this->normalizeInner($p, $inf);
+        } finally {
+            $this->solveDepth--;
+        }
+    }
+
+    private function normalizeInner(TyProj $p, Infer $inf): Ty {
         $self = $inf->shallow($p->self);
         if ($self instanceof TyInfer) return $p;
         if ($self instanceof TyParam) {
@@ -2208,38 +2239,63 @@ final class Lower {
     public function boundsOf(TyParam $p): array {
         if (isset($this->boundsCache[$p->key])) return $this->boundsCache[$p->key];
         $owner = $this->r->all[$p->owner];
-        $out = [];
+        // the bound paths, each with the environment it is written in
+        $paths = [];
         if ($p->index === -1) {
-            $out[] = [$owner, $this->ownParams($owner)];
+            $selfEntry = [$owner, $this->ownParams($owner), []];
         } else {
             $env = $this->envFor($owner);
             $g = $owner->syn['generics'][$p->index] ?? null;
             foreach ($g['bounds'] ?? [] as $b) {
-                if ($b['k'] !== 'TraitBound') continue;
-                $tr = $this->traitRef($b['path'], $env, $owner->syn);
-                if ($tr !== null) $out[] = $tr;
+                if ($b['k'] === 'TraitBound') $paths[] = [$b['path'], $env, $owner->syn];
             }
             foreach ($owner->syn['where'] ?? [] as $w) {
                 if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) !== 1
                     || $w['type']['path']['segs'][0]['name'] !== $p->name) continue;
                 foreach ($w['bounds'] as $b) {
-                    if ($b['k'] !== 'TraitBound') continue;
-                    $tr = $this->traitRef($b['path'], $env, $owner->syn);
-                    if ($tr !== null) $out[] = $tr;
+                    if ($b['k'] === 'TraitBound') $paths[] = [$b['path'], $env, $owner->syn];
                 }
             }
         }
-        // supertraits (`trait B: A`)
+        // Phase 1: which traits, with no arguments yet, so that a bound whose
+        // arguments name this parameter's associated types (`T: Tr<X = T::Y>`)
+        // finds the trait instead of recursing forever.
+        $out = isset($selfEntry) ? [$selfEntry] : [];
+        foreach ($paths as [$path, $env]) {
+            $d = $this->traitDefOf($path, $env);
+            if ($d !== null) $out[] = [$d, [], []];
+        }
         for ($i = 0; $i < count($out); $i++) {
-            $tr = $out[$i][0];
+            foreach ($out[$i][0]->syn['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $d = $this->traitDefOf($b['path'], $this->envFor($out[$i][0]));
+                if ($d !== null && !in_array($d, array_column($out, 0), true)) $out[] = [$d, [], []];
+            }
+        }
+        $this->boundsCache[$p->key] = $out;
+        // Phase 2: the arguments and `Name = T` bindings.
+        $full = isset($selfEntry) ? [$selfEntry] : [];
+        foreach ($paths as [$path, $env, $node]) {
+            $tr = $this->traitRef($path, $env, $node);
+            if ($tr !== null) $full[] = $tr;
+        }
+        for ($i = 0; $i < count($full); $i++) {
+            $tr = $full[$i][0];
             $tenv = $this->envFor($tr);
             foreach ($tr->syn['bounds'] ?? [] as $b) {
                 if ($b['k'] !== 'TraitBound') continue;
                 $sup = $this->traitRef($b['path'], $tenv, $tr->syn);
-                if ($sup !== null && !in_array($sup[0], array_column($out, 0), true)) $out[] = $sup;
+                if ($sup !== null && !in_array($sup[0], array_column($full, 0), true)) $full[] = $sup;
             }
         }
-        return $this->boundsCache[$p->key] = $out;
+        return $this->boundsCache[$p->key] = $full;
+    }
+
+    // Just the trait a bound path names (no arguments lowered).
+    private function traitDefOf(array $path, array $env): ?Def {
+        if ($path['k'] !== 'Path') return null;
+        $res = $this->r->resolvePath(array_map(fn($s) => $s['name'], $path['segs']), 'types', $env['scope'] ?? $this->scopeDef ?? $this->r->root);
+        return $res !== null && !$res[1] && $res[0]->kind === 'trait' ? $res[0] : null;
     }
 
     // Does $t implement $trait<$targs>? Unknown types are given the benefit of
@@ -2256,7 +2312,20 @@ final class Lower {
 
     // The impl of $trait<$targs> for $t: [impl Def, impl args], binding the
     // impl's parameters (and any inference variables in $t / $targs).
+    private int $solveDepth = 0;
+    public int $overflows = 0;   // trait-solving depth limit hits (rustc's recursion_limit)
+
     public function selectImpl(Def $trait, Ty $t, array $targs, Infer $inf): ?array {
+        if ($this->solveDepth >= 32) { $this->overflows++; return null; }
+        $this->solveDepth++;
+        try {
+            return $this->selectImplInner($trait, $t, $targs, $inf);
+        } finally {
+            $this->solveDepth--;
+        }
+    }
+
+    private function selectImplInner(Def $trait, Ty $t, array $targs, Infer $inf): ?array {
         foreach ($this->traitImpls[$trait->id] ?? [] as $im) {
             $implArgs = array_map(fn() => $inf->fresh(), $this->ownParams($im));
             $map = [];

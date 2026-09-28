@@ -30,15 +30,25 @@ final class Infer {
     // Turns an associated type projection into the type it stands for, when
     // it can be known (set by Lower; returns the projection otherwise).
     public ?Closure $normalizer = null;
+    private int $projDepth = 0;
 
     public function unify(Ty $a, Ty $b): bool {
         $a = $this->shallow($a);
         $b = $this->shallow($b);
         if ($a === $b) return true;
         if ($this->normalizer !== null && ($a instanceof TyProj || $b instanceof TyProj)) {
+            // normalizing can yield another projection; do not chase that forever
+            if ($this->projDepth >= 16) return false;
             $na = $a instanceof TyProj ? ($this->normalizer)($a, $this) : $a;
             $nb = $b instanceof TyProj ? ($this->normalizer)($b, $this) : $b;
-            if ($na !== $a || $nb !== $b) return $this->unify($na, $nb);
+            if ($na !== $a || $nb !== $b) {
+                $this->projDepth++;
+                try {
+                    return $this->unify($na, $nb);
+                } finally {
+                    $this->projDepth--;
+                }
+            }
             // an unknowable projection only equals itself or a variable
             if ($a instanceof TyInfer) return $this->bind($a, $b);
             if ($b instanceof TyInfer) return $this->bind($b, $a);

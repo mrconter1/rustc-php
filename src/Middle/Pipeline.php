@@ -37,16 +37,17 @@ final class Pipeline {
     public static function check(string $input): array {
         $errors = [];
         try {
-            [$r, $lower] = self::front($input);
+            [$r, $lower] = self::front($input, true);
         } catch (RustError | ResolveError $e) {
             return ['errors' => ['(crate)' => $e->getMessage()], 'bodies' => 0, 'defs' => 0];
         }
+        foreach ($r->errors as $where => $msgs) $errors[$where] = $msgs[0] . (count($msgs) > 1 ? ' (+' . (count($msgs) - 1) . ' more)' : '');
         $lower->lowerAll($errors);
         return ['errors' => $errors, 'bodies' => $lower->checked, 'items' => $lower->itemsChecked, 'defs' => count($r->all)];
     }
 
     // Everything up to lowering: [Resolver, Lower].
-    private static function front(string $input): array {
+    private static function front(string $input, bool $collect = false): array {
         $x = new CrateExpander();
         $x->load($input);
         if ($x->load_errors) throw new RustError($x->load_errors[0]);
@@ -68,7 +69,7 @@ final class Pipeline {
             $prelude = (new SynParser($preludeTokens))->parseFile();
             self::annotate($prelude, $preludeTokens);
         }
-        $r = new Resolver($crate, $prelude);
+        $r = new Resolver($crate, $prelude, $collect);
         return [$r, new Lower($r, $tokens, $preludeTokens)];
     }
 
