@@ -76,7 +76,7 @@ class Parser {
         $consts    = [];
         $statics   = [];
         while (!$this->check(Token::EOF)) {
-            $this->skipAttributes();
+            $derives = $this->skipAttributes();
             $is_pub = false;
             if ($this->check(Token::PUB)) {
                 $is_pub = true;
@@ -89,9 +89,13 @@ class Parser {
             } elseif ($this->check(Token::TRAIT)) {
                 $traits[] = $this->parseTrait($is_pub);
             } elseif ($this->check(Token::STRUCT)) {
-                $structs[] = $this->parseStruct($is_pub);
+                $sd = $this->parseStruct($is_pub);
+                $sd->derives = $derives;
+                $structs[] = $sd;
             } elseif ($this->check(Token::ENUM)) {
-                $enums[] = $this->parseEnum($is_pub);
+                $ed = $this->parseEnum($is_pub);
+                $ed->derives = $derives;
+                $enums[] = $ed;
             } elseif ($this->check(Token::IMPL)) {
                 $impls[] = $this->parseImpl();
             } elseif ($this->check(Token::CONST)) {
@@ -1256,20 +1260,28 @@ class Parser {
         return null;
     }
 
-    private function skipAttributes(): void {
+    // Skips `#[...]` / `#![...]` attributes and returns the trait names of any
+    // `#[derive(...)]` among them; everything else in an attribute is ignored.
+    private function skipAttributes(): array {
+        $derives = [];
         while ($this->check(Token::HASH)) {
             $this->pos++;
             if ($this->check(Token::BANG)) {
                 $this->pos++;
             }
             $this->expect(Token::LBRACKET);
+            $is_derive = $this->check(Token::IDENT) && $this->current()->value === 'derive';
             $depth = 1;
             while ($depth > 0 && !$this->check(Token::EOF)) {
                 if ($this->check(Token::LBRACKET)) $depth++;
                 elseif ($this->check(Token::RBRACKET)) $depth--;
+                elseif ($is_derive && $this->check(Token::IDENT) && $this->current()->value !== 'derive') {
+                    $derives[] = $this->current()->value;
+                }
                 $this->pos++;
             }
         }
+        return $derives;
     }
 
     private function expect(string $type): Token {

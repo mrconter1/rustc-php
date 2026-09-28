@@ -54,7 +54,7 @@ class AstPrinter {
 
     private function struct(StructDefNode $s): string {
         $fields = array_map(fn($f) => ($f['pub'] ? 'pub ' : '') . "{$f['name']}: {$f['type']},", $s->fields);
-        return ($s->is_pub ? 'pub ' : '') . "struct {$s->name}" . $this->typeParams($s->type_params, [])
+        return $this->derives($s->derives) . ($s->is_pub ? 'pub ' : '') . "struct {$s->name}" . $this->typeParams($s->type_params, [])
              . " {\n" . $this->indentLines($fields) . "}";
     }
 
@@ -63,7 +63,11 @@ class AstPrinter {
             fn($v) => $v['name'] . ($v['fields'] ? '(' . implode(', ', $v['fields']) . ')' : '') . ',',
             $e->variants
         );
-        return ($e->is_pub ? 'pub ' : '') . "enum {$e->name} {\n" . $this->indentLines($variants) . "}";
+        return $this->derives($e->derives) . ($e->is_pub ? 'pub ' : '') . "enum {$e->name} {\n" . $this->indentLines($variants) . "}";
+    }
+
+    private function derives(array $traits): string {
+        return $traits ? '#[derive(' . implode(', ', $traits) . ")]\n" : '';
     }
 
     private function trait(TraitNode $t): string {

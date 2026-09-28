@@ -87,6 +87,7 @@ class EnumDefNode {
     public array  $variants; // [['name' => string, 'fields' => [string, ...]], ...]
     public bool   $is_pub;
     public int    $line;
+    public array  $derives = []; // trait names from #[derive(...)]
     public function __construct(string $name, array $variants, int $line, bool $is_pub = false) {
         $this->name     = $name;
         $this->variants = $variants;
@@ -145,6 +146,7 @@ class StructDefNode {
     public bool    $is_pub;
     public ?string $module;
     public int     $line;
+    public array   $derives = []; // trait names from #[derive(...)], e.g. ['Clone', 'Copy']
     public function __construct(string $name, array $fields, int $line, array $type_params = [], bool $is_pub = false, ?string $module = null) {
         $this->name        = $name;
         $this->fields      = $fields;

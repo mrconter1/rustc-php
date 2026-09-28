@@ -799,7 +799,9 @@ class Monomorphizer {
             $new_fields[] = ['name' => $f['name'], 'type' => $this->substituteType($f['type'], $map)];
         }
 
-        $this->concrete_structs[] = new StructDefNode($mangled, $new_fields, $sd->line, [], $sd->is_pub, $sd->module);
+        $concrete = new StructDefNode($mangled, $new_fields, $sd->line, [], $sd->is_pub, $sd->module);
+        $concrete->derives = $sd->derives;
+        $this->concrete_structs[] = $concrete;
     }
 
     private function emitImpl(int $impl_idx, array $map): void {

@@ -391,12 +391,16 @@ class ModuleResolver {
                 ];
             }
             $struct_module = $prefix === '' ? null : $prefix;
-            $all_structs[] = new StructDefNode($mangled_name, $fields, $sd->line, $sd->type_params, $sd->is_pub, $struct_module);
+            $new_sd = new StructDefNode($mangled_name, $fields, $sd->line, $sd->type_params, $sd->is_pub, $struct_module);
+            $new_sd->derives = $sd->derives;
+            $all_structs[] = $new_sd;
         }
 
         foreach ($ast->enums as $ed) {
             $mangled_name = $prefix === '' ? $ed->name : $prefix . '__' . $ed->name;
-            $all_enums[] = new EnumDefNode($mangled_name, $ed->variants, $ed->line, $ed->is_pub);
+            $new_ed = new EnumDefNode($mangled_name, $ed->variants, $ed->line, $ed->is_pub);
+            $new_ed->derives = $ed->derives;
+            $all_enums[] = $new_ed;
         }
 
         foreach ($ast->functions as $fn) {

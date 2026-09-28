@@ -347,7 +347,11 @@ class ClosureDesugar {
         if (empty($fields)) {
             $fields[] = ['name' => '_dummy', 'type' => 'i32'];
         }
-        $this->new_structs[] = new StructDefNode($struct_name, $fields, $node->line);
+        // A Rust closure is Copy when everything it captures is; the checker's
+        // field check then decides, as it does for any derived Copy.
+        $env = new StructDefNode($struct_name, $fields, $node->line);
+        $env->derives = ['Clone', 'Copy'];
+        $this->new_structs[] = $env;
 
         // Rewrite closure body: replace captured idents with __env.field
         $fn_body = $this->rewriteClosureBody($node->body, $captures, $param_names);
