@@ -103,6 +103,14 @@ php tests/run.php
 
 Tests run in parallel, one worker per core by default; pass `-j N` to choose, or `-j 1` to run serially. The runner prints the five slowest tests at the end.
 
+```
+php tests/run.php borrow match       # only tests whose path contains "borrow" or "match"
+php tests/run.php --failed           # only the tests that failed last time
+php tests/run.php --watch [filter]   # rerun whenever src/, std/, tests/ or rustc.php changes
+```
+
+A PHP warning or notice raised while compiling fails the test, since it means the compiler read something that was not there.
+
 On Linux the compiled binaries are run directly. On Windows every binary is run through `wsl`, which costs about a second per test, so the fastest option there is to run the whole suite inside WSL:
 
 ```

@@ -14,20 +14,45 @@ set_error_handler(function (int $level, string $message, string $file, int $line
     throw new ErrorException("PHP warning: $message at " . basename($file) . ":$line", 0, $level, $file, $line);
 });
 
-// Usage: php tests/run.php [-j N]
+// Usage: php tests/run.php [-j N] [--failed] [--watch] [pattern ...]
+//   pattern   only run tests whose path contains one of the patterns
+//   --failed  only run the tests that failed last time
+//   --watch   rerun whenever a file under src/, std/ or tests/ changes
 // Tests are split round-robin across N worker processes (default: one per core).
-// A worker is this same script started with --worker <index> <count>.
-$jobs   = null;
-$worker = null;
+// A worker is this same script started with --worker <index> <count> <list file>.
+const LAST_FAILED = __DIR__ . '/.last-failed';
+
+$jobs     = null;
+$worker   = null;
+$patterns = [];
+$only_failed = false;
+$watch    = false;
+$passthru_args = [];
 for ($i = 1; $i < $argc; $i++) {
     if ($argv[$i] === '-j' && isset($argv[$i + 1])) {
         $jobs = max(1, (int)$argv[++$i]);
-    } elseif ($argv[$i] === '--worker' && isset($argv[$i + 2])) {
-        $worker = [(int)$argv[$i + 1], (int)$argv[$i + 2]];
-        $i += 2;
+        array_push($passthru_args, '-j', (string)$jobs);
+    } elseif ($argv[$i] === '--worker' && isset($argv[$i + 3])) {
+        $worker = [(int)$argv[$i + 1], (int)$argv[$i + 2], $argv[$i + 3]];
+        $i += 3;
+    } elseif ($argv[$i] === '--failed') {
+        $only_failed = true;
+        $passthru_args[] = '--failed';
+    } elseif ($argv[$i] === '--watch') {
+        $watch = true;
+    } elseif (str_starts_with($argv[$i], '-')) {
+        fwrite(STDERR, "Unknown option: {$argv[$i]}\n");
+        exit(2);
+    } else {
+        $patterns[] = $argv[$i];
+        $passthru_args[] = $argv[$i];
     }
 }
 $jobs ??= defaultJobs();
+
+if ($watch) {
+    watchLoop($passthru_args);
+}
 
 $suffix     = $worker !== null ? '_' . $worker[0] : '';
 $tmp_binary = NATIVE
@@ -47,18 +72,10 @@ require_once $src_dir . '/X86.php';
 require_once $src_dir . '/CodeGen/CodeGen.php';
 require_once $src_dir . '/Elf.php';
 
-$files = [];
-$it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cases_dir));
-foreach ($it as $f) {
-    if ($f->isFile() && $f->getExtension() === 'rs') {
-        $files[] = $f->getPathname();
-    }
-}
-sort($files);
-
 if ($worker !== null) {
     // Worker: run our share of the files and report one JSON line per test.
-    [$index, $count] = $worker;
+    [$index, $count, $list] = $worker;
+    $files = file($list, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
     foreach ($files as $n => $file) {
         if ($n % $count !== $index) continue;
         $result = runOne($file, $cases_dir, $tmp_binary);
@@ -68,7 +85,39 @@ if ($worker !== null) {
     exit(0);
 }
 
+$files = [];
+$it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cases_dir));
+foreach ($it as $f) {
+    if ($f->isFile() && $f->getExtension() === 'rs') {
+        $files[] = $f->getPathname();
+    }
+}
+sort($files);
+
+$all_selected = !$patterns && !$only_failed;
+if ($only_failed) {
+    $last  = file_exists(LAST_FAILED) ? file(LAST_FAILED, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [];
+    $files = array_values(array_filter($files, fn($f) => in_array(testName($f, $cases_dir), $last, true)));
+    if (!$files) {
+        echo "No failures recorded from the last run.\n";
+        exit(0);
+    }
+}
+if ($patterns) {
+    $files = array_values(array_filter($files, function ($f) use ($patterns, $cases_dir) {
+        foreach ($patterns as $p) {
+            if (str_contains(testName($f, $cases_dir), $p)) return true;
+        }
+        return false;
+    }));
+    if (!$files) {
+        echo "No tests match: " . implode(', ', $patterns) . "\n";
+        exit(1);
+    }
+}
+
 $start = hrtime(true);
+$jobs  = min($jobs, count($files));
 
 if ($jobs === 1) {
     $results = [];
@@ -78,7 +127,7 @@ if ($jobs === 1) {
     }
     @unlink($tmp_binary);
 } else {
-    $results = runWorkers($jobs);
+    $results = runWorkers($jobs, $files);
 }
 
 usort($results, fn($a, $b) => strcmp($a['name'], $b['name']));
@@ -117,7 +166,55 @@ if ($failed > 0) {
     }
 }
 
+// A full run replaces the record. A partial run only updates the tests it ran,
+// so `--failed` after fixing one test still remembers the others.
+$record = $all_selected || !file_exists(LAST_FAILED)
+    ? []
+    : file(LAST_FAILED, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES);
+$ran    = array_column($results, 'name');
+$record = array_diff($record, $ran);
+foreach ($failed_tests as $t) $record[] = $t['name'];
+sort($record);
+file_put_contents(LAST_FAILED, $record ? implode("\n", array_unique($record)) . "\n" : '');
+
 exit($failed > 0 ? 1 : 0);
+
+function testName(string $file, string $cases_dir): string {
+    return str_replace('\\', '/', substr($file, strlen($cases_dir) + 1));
+}
+
+// Reruns the suite in a fresh PHP process (so compiler edits are picked up)
+// every time a file under src/, std/, tests/ or rustc.php changes.
+function watchLoop(array $args): never {
+    $root = dirname(__DIR__);
+    $cmd  = [PHP_BINARY, __FILE__, ...$args];
+    $seen = null;
+    while (true) {
+        $now = treeStamp($root);
+        if ($now !== $seen) {
+            $seen = $now;
+            fwrite(STDOUT, "\n===== " . date('H:i:s') . " =====\n");
+            fflush(STDOUT);
+            $proc = proc_open($cmd, [1 => STDOUT, 2 => STDERR], $pipes, $root);
+            proc_close($proc);
+        }
+        usleep(300_000);
+    }
+}
+
+function treeStamp(string $root): string {
+    clearstatcache(); // PHP caches mtimes; without this no change is ever seen
+    $parts = [];
+    foreach (['src', 'std', 'tests'] as $dir) {
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/$dir", FilesystemIterator::SKIP_DOTS));
+        foreach ($it as $f) {
+            if ($f->getFilename() === '.last-failed') continue;
+            $parts[] = $f->getPathname() . ':' . $f->getMTime() . ':' . $f->getSize();
+        }
+    }
+    $parts[] = filemtime("$root/rustc.php");
+    return md5(implode("\n", $parts));
+}
 
 function defaultJobs(): int {
     $n = NATIVE ? (int)@shell_exec('nproc') : (int)getenv('NUMBER_OF_PROCESSORS');
@@ -152,11 +249,14 @@ function runOne(string $file, string $cases_dir, string $tmp_binary): ?array {
 
 // Workers write to temp files rather than pipes: stream_select does not work
 // on pipes under Windows, and a full pipe buffer would stall a worker.
-function runWorkers(int $jobs): array {
+function runWorkers(int $jobs, array $files): array {
+    $list = tempnam(sys_get_temp_dir(), 'rustc-php-l');
+    file_put_contents($list, implode("\n", $files) . "\n");
+
     $procs = [];
     for ($k = 0; $k < $jobs; $k++) {
         $out = tempnam(sys_get_temp_dir(), 'rustc-php-w');
-        $cmd = [PHP_BINARY, __FILE__, '--worker', (string)$k, (string)$jobs];
+        $cmd = [PHP_BINARY, __FILE__, '--worker', (string)$k, (string)$jobs, $list];
         $proc = proc_open($cmd, [1 => ['file', $out, 'w'], 2 => STDERR], $pipes, dirname(__DIR__));
         $procs[] = [$proc, $out];
     }
@@ -175,6 +275,7 @@ function runWorkers(int $jobs): array {
         if ($code !== 0) fwrite(STDERR, "worker exited with code $code\n");
         @unlink($out);
     }
+    @unlink($list);
     return $results;
 }
 
