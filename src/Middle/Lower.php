@@ -32,6 +32,10 @@ final class Lower {
     private Def $scopeDef;          // module or block scope names resolve in
     private array $env;             // generic environment of the current item
     private array $pendingChecks = [];
+    public array $closureInfo = [];     // closure def id => ['nparent' => generic args before the captures]
+    private array $closureSigs = [];    // closure def id => ['params' => [Ty], 'ret' => Ty]
+    private array $closureBodies = [];  // closures of the body being lowered (finished with it)
+    private ?array $closureHint = null; // the Fn(..) signature the next closure argument is checked against
 
     public function __construct(private Resolver $r, private array $tokens, private array $preludeTokens) {
         foreach ($r->all as $d) {
@@ -86,8 +90,10 @@ final class Lower {
     public function lowerAll(): void {
         foreach ($this->r->all as $d) {
             if ($d->kind === 'fn' && $d->syn['body'] !== null) {
+                $this->closureBodies = [];
                 $this->bodies[$d->id] = $this->lowerFn($d);
                 (new MoveCheck($this->bodies[$d->id], $d->name))->check();
+                foreach ($this->closureBodies as $cb) (new MoveCheck($cb, $d->name . '::{closure}'))->check();
             }
         }
     }
@@ -335,6 +341,16 @@ final class Lower {
     private function finish(): void {
         foreach ($this->pendingChecks as $c) $c();
         $this->pendingChecks = [];
+        $main = $this->body;
+        foreach ($this->closureBodies as $cb) {
+            $this->body = $cb;
+            $this->finishBody();
+        }
+        $this->body = $main;
+        $this->finishBody();
+    }
+
+    private function finishBody(): void {
         $deep = fn(Ty $t) => $this->inf->deep($t, true);
         foreach ($this->body->locals as $l) {
             $l->ty = $deep($l->ty);
@@ -430,6 +446,10 @@ final class Lower {
             return true;
         }
         if ($t instanceof TyParam) return $this->paramHasBound($t, 'Copy');
+        if ($t instanceof TyClosure) {
+            foreach (array_slice($t->args, $this->closureInfo[$t->def->id]['nparent'] ?? 0) as $c) if (!$this->isCopy($c)) return false;
+            return true;
+        }
         return false;
     }
 
@@ -585,7 +605,14 @@ final class Lower {
         $this->scopes[count($this->scopes) - 1][$name] = $local;
     }
 
-    private function lookupLocal(string $name): ?int {
+    // A local's place: a local of this body, or inside a closure a captured
+    // variable reached through the environment.
+    private function localPlace(string $name): ?Place {
+        $l = $this->lookupLocal($name);
+        return $l === null ? null : ($l instanceof Place ? $l : new Place($l));
+    }
+
+    private function lookupLocal(string $name): int|Place|null {
         for ($i = count($this->scopes) - 1; $i >= 0; $i--) {
             if (isset($this->scopes[$i][$name])) return $this->scopes[$i][$name];
         }
@@ -677,6 +704,7 @@ final class Lower {
                 $this->assign($t, ['agg', ['array'], array_fill(0, $n, ['copy', $one])]);
                 return $this->use($t);
             case 'MacroExpr': return $this->macro($e['mac'], $e, $expect);
+            case 'Closure': return $this->closure($e, $expect);
         }
         throw $this->err("The expression {$e['k']} is not supported by the new pipeline yet", $e);
     }
@@ -760,8 +788,8 @@ final class Lower {
     private function pathExpr(array $e, ?Ty $expect): array {
         $segs = $e['path']['segs'] ?? null;
         if ($e['path']['k'] === 'Path' && count($segs) === 1 && !$e['path']['global'] && !isset($segs[0]['args'])) {
-            $l = $this->lookupLocal($segs[0]['name']);
-            if ($l !== null) return $this->use(new Place($l));
+            $l = $this->localPlace($segs[0]['name']);
+            if ($l !== null) return $this->use($l);
         }
         $v = $this->valuePath($e['path'], $e);
         return $v;
@@ -989,8 +1017,8 @@ final class Lower {
             case 'PathExpr':
                 $segs = $e['path']['segs'] ?? [];
                 if (count($segs) === 1) {
-                    $l = $this->lookupLocal($segs[0]['name']);
-                    if ($l !== null) return new Place($l);
+                    $l = $this->localPlace($segs[0]['name']);
+                    if ($l !== null) return $l;
                 }
                 break;
             case 'Unary':
@@ -1699,6 +1727,13 @@ final class Lower {
         $f = $this->expr($callee);
         $ft = $this->inf->shallow($this->opTy($f));
         if ($ft instanceof TyFnDef) return $this->callFn($ft->def, $ft->args, $e['args'], $e, $expect);
+        if ($ft instanceof TyClosure) {
+            $sig = $this->closureSigs[$ft->def->id];
+            return $this->dynCall($f, $ft, $sig['params'], $sig['ret'], $e);
+        }
+        if ($ft instanceof TyParam && ($fb = $this->fnBound($ft)) !== null) {
+            return $this->dynCall($f, $ft, $fb[0], $fb[1], $e);
+        }
         if ($ft instanceof TyFnPtr) {
             $ops = $this->args($e['args'], $ft->params, $e);
             $dest = $this->temp($ft->ret);
@@ -1719,13 +1754,53 @@ final class Lower {
         return $this->construct($ty, $d->kind === 'variant' ? $d->index : 0, $ops);
     }
 
+    // Calling a closure, or a value whose type is only known to be callable
+    // (`F: Fn(A) -> R`): code generation picks the function per concrete type.
+    private function dynCall(array $f, Ty $ft, array $ptys, Ty $ret, array $e): array {
+        $fp = $this->opPlace($f);
+        $r = $this->temp(Ty::ptr($ft, true));
+        $this->assign($r, ['addr', true, $fp]);
+        $ops = $this->args($e['args'], $ptys, $e);
+        $dest = $this->temp($ret);
+        $next = $this->body->newBlock();
+        $this->term(['call', ['dyncall', ['copy', $r]], $ops, $dest, $next]);
+        $this->bb = $next;
+        return $this->use($dest);
+    }
+
+    // The `Fn(A, B) -> R` bound of a type parameter: [[A, B], R], or null.
+    private function fnBound(TyParam $p): ?array {
+        if ($p->index < 0) return null;
+        $owner = $this->r->all[$p->owner];
+        $env = $this->envFor($owner);
+        $bounds = $owner->syn['generics'][$p->index]['bounds'] ?? [];
+        foreach ($owner->syn['where'] ?? [] as $w) {
+            if ($w['k'] === 'TypePred' && $w['type']['k'] === 'PathType' && count($w['type']['path']['segs'] ?? []) === 1
+                && $w['type']['path']['segs'][0]['name'] === $p->name) array_push($bounds, ...$w['bounds']);
+        }
+        foreach ($bounds as $b) {
+            if ($b['k'] !== 'TraitBound') continue;
+            $seg = end($b['path']['segs']);
+            if (!in_array($seg['name'], ['Fn', 'FnMut', 'FnOnce'], true) || !isset($seg['fn_args'])) continue;
+            $params = array_map(fn($t) => $this->lowerTy($t, $env), $seg['fn_args']['inputs']);
+            $ret = $seg['fn_args']['output'] !== null ? $this->lowerTy($seg['fn_args']['output'], $env) : Ty::unit();
+            return [$params, $ret];
+        }
+        return null;
+    }
+
     // Evaluates call arguments against parameter types (coercing each).
-    private function args(array $argExprs, array $ptys, array $e): array {
+    private function args(array $argExprs, array $ptys, array $e, ?array $rawPtys = null, array $map = []): array {
         if (count($argExprs) !== count($ptys)) {
             throw $this->err('this function takes ' . count($ptys) . ' argument' . (count($ptys) === 1 ? '' : 's') . ' but ' . count($argExprs) . ' ' . (count($argExprs) === 1 ? 'argument was' : 'arguments were') . ' supplied', $e);
         }
         $ops = [];
         foreach ($argExprs as $i => $a) {
+            // a closure passed for `F: Fn(..)` is checked against that signature
+            $raw = $rawPtys[$i] ?? null;
+            if ($a['k'] === 'Closure' && $raw instanceof TyParam && ($fb = $this->fnBound($raw)) !== null) {
+                $this->closureHint = [array_map(fn($t) => Ty::subst($t, $map), $fb[0]), Ty::subst($fb[1], $map)];
+            }
             $op = $this->expr($a, $ptys[$i]);
             $t = $this->temp($ptys[$i]);
             $this->coerceInto($t, $op, $ptys[$i], $a);
@@ -1744,10 +1819,10 @@ final class Lower {
         $ret = Ty::subst($sig['ret'], $map);
         if ($expect !== null) $this->inf->probe(fn() => $this->inf->unify($expect, $ret));
         if ($selfOp !== null) {
-            $rest = $this->args($argExprs, array_slice($ptys, 1), $e);
+            $rest = $this->args($argExprs, array_slice($ptys, 1), $e, array_slice($sig['params'], 1), $map);
             $ops = [$selfOp, ...$rest];
         } else {
-            $ops = $this->args($argExprs, $ptys, $e);
+            $ops = $this->args($argExprs, $ptys, $e, $sig['params'], $map);
         }
         $dest = $this->temp($ret);
         $next = $this->body->newBlock();
@@ -1980,6 +2055,142 @@ final class Lower {
         };
     }
 
+    // ---- closures -------------------------------------------------------------------------------------
+
+    private function closure(array $e, ?Ty $expect): array {
+        $def = new Def('closure', '{closure}', $this->fn, $e);
+        $this->r->all[$def->id] = $def;
+        $hint = $this->closureHint;
+        $this->closureHint = null;
+        // captures: the enclosing locals the body names
+        $paramNames = [];
+        foreach ($e['params'] as $p) $this->patternNames($p['pat'], $paramNames);
+        $caps = [];
+        foreach ($this->usedNames($e['body']) as $n) {
+            if (in_array($n, $paramNames, true) || isset($caps[$n])) continue;
+            $p = $this->localPlace($n);
+            if ($p !== null) $caps[$n] = $p;
+        }
+        $parent = $this->body->generics;
+        $capTys = [];
+        $capOps = [];
+        $capByRef = [];
+        foreach ($caps as $n => $p) {
+            $ty = $this->body->placeTy($p);
+            if ($e['move']) {
+                $capTys[] = $ty;
+                $capOps[] = $this->use($p);
+                $capByRef[] = false;
+                continue;
+            }
+            $mut = $this->body->locals[$p->local]->mut && $this->mutatedIn($e['body'], $n);
+            $rty = Ty::ref($ty, $mut);
+            $t = $this->temp($rty);
+            $this->assign($t, ['ref', $mut, $p]);
+            $capTys[] = $rty;
+            $capOps[] = ['copy', $t];
+            $capByRef[] = true;
+        }
+        $cty = Ty::closure($def, [...$parent, ...$capTys]);
+        $this->closureInfo[$def->id] = ['nparent' => count($parent)];
+        // the signature: annotations, else what the callee's bound says, else inferred
+        $ptys = [];
+        foreach ($e['params'] as $i => $p) {
+            $ptys[] = $p['type'] !== null ? $this->lowerTy($p['type'], $this->env) : ($hint[0][$i] ?? $this->inf->fresh());
+            if ($p['type'] !== null && isset($hint[0][$i])) $this->unifyOrFail($hint[0][$i], $ptys[$i], $e);
+        }
+        $ret = $e['ret'] !== null ? $this->lowerTy($e['ret'], $this->env) : ($hint[1] ?? $this->inf->fresh());
+        if ($hint !== null && count($hint[0]) !== count($ptys)) throw $this->err('closure takes ' . count($ptys) . ' arguments but the bound expects ' . count($hint[0]), $e);
+        $this->closureSigs[$def->id] = ['params' => $ptys, 'ret' => $ret];
+
+        // the body, into its own Body, with this function's inference context
+        $saved = [$this->body, $this->bb, $this->dead, $this->scopes, $this->loops];
+        $body = new Body($def, $parent);
+        $this->body = $body;
+        $body->newLocal($ret, 'return');
+        $envL = $body->newLocal(Ty::ptr($cty, true), 'env');
+        $capScope = [];
+        $i = 0;
+        foreach ($caps as $n => $_) {
+            $fp = (new Place($envL))->project('deref', null, $cty)->project('field', $i, $capTys[$i]);
+            $capScope[$n] = $capByRef[$i] ? $fp->project('deref', null, $capTys[$i]->inner) : $fp;
+            $i++;
+        }
+        $this->scopes = [$capScope, []];
+        $this->loops = [];
+        $this->dead = false;
+        $this->bb = $body->newBlock();
+        $patterned = [];
+        foreach ($e['params'] as $i => $p) {
+            $pat = $p['pat'];
+            if ($pat['k'] === 'IdentPat' && $pat['sub'] === null && !$pat['ref']) {
+                $this->declare($pat['name'], $body->newLocal($ptys[$i], $pat['name'], $pat['mut']));
+            } else {
+                $patterned[] = [$pat, $body->newLocal($ptys[$i]), $ptys[$i]];
+            }
+        }
+        $body->argCount = 1 + count($ptys);
+        foreach ($patterned as [$pat, $l, $ty]) $this->bindIrrefutable($pat, new Place($l), $ty);
+        $v = $this->expr($e['body'], $ret);
+        if (!$this->dead) {
+            $this->coerceInto(new Place(0), $v, $ret, $e);
+            $this->term(['return']);
+        }
+        $this->closureBodies[] = $body;
+        $this->bodies[$def->id] = $body;
+        [$this->body, $this->bb, $this->dead, $this->scopes, $this->loops] = $saved;
+
+        $t = $this->temp($cty);
+        $this->assign($t, ['agg', ['closure', $cty], $capOps]);
+        return $this->use($t);
+    }
+
+    private function patternNames(array $pat, array &$out): void {
+        if (($pat['k'] ?? null) === 'IdentPat') $out[] = $pat['name'];
+        foreach ($pat as $k => $v) if (is_array($v) && $k !== 'l') $this->patternNames($v, $out);
+    }
+
+    // Every single-segment name an expression mentions, macro arguments
+    // included (their tokens, and `{name}` inside format strings).
+    private function usedNames(array $node): array {
+        $out = [];
+        $walk = function (array $n) use (&$walk, &$out) {
+            if (($n['k'] ?? null) === 'PathExpr' && ($n['path']['k'] ?? null) === 'Path' && count($n['path']['segs']) === 1) {
+                $out[] = $n['path']['segs'][0]['name'];
+            }
+            if (isset($n['mac']) || ($n['k'] ?? null) === 'MacroCall') {
+                $mac = $n['mac'] ?? $n;
+                $toks = $this->tokensOf($this->fn);
+                for ($i = $mac['args']['from']; $i <= $mac['args']['to']; $i++) {
+                    $t = $toks[$i];
+                    if ($t->type === 'IDENT') $out[] = $t->value;
+                    if ($t->type === 'STR_LIT' && preg_match_all('/\{([A-Za-z_][A-Za-z0-9_]*)[}:]/', (string)$t->value, $m)) array_push($out, ...$m[1]);
+                }
+            }
+            foreach ($n as $k => $v) if (is_array($v) && $k !== 'mac') $walk($v);
+        };
+        $walk($node);
+        return array_values(array_unique($out));
+    }
+
+    // Does the body assign to, `&mut`-borrow or call a method on `name`?
+    private function mutatedIn(array $node, string $name): bool {
+        $root = function (array $x) use (&$root) {
+            while (in_array($x['k'] ?? null, ['Field', 'Index', 'Paren'], true)) $x = $x['expr'];
+            return ($x['k'] ?? null) === 'PathExpr' && count($x['path']['segs'] ?? []) === 1 ? $x['path']['segs'][0]['name'] : null;
+        };
+        $found = false;
+        $walk = function (array $n) use (&$walk, &$found, $root, $name) {
+            $k = $n['k'] ?? null;
+            if ($k === 'Assign' && $root($n['lhs']) === $name) $found = true;
+            if ($k === 'AddrOf' && $n['mut'] && $root($n['expr']) === $name) $found = true;
+            if ($k === 'MethodCall' && $root($n['recv']) === $name) $found = true;
+            foreach ($n as $kk => $v) if (is_array($v) && !$found) $walk($v);
+        };
+        $walk($node);
+        return $found;
+    }
+
     // ---- macros ---------------------------------------------------------------------------------------
 
     private function macro(array $mac, array $node, ?Ty $expect = null): array {
@@ -2068,9 +2279,9 @@ final class Lower {
             } elseif (ctype_digit($arg)) {
                 $op = $ops[(int)$arg] ?? throw $this->err('invalid reference to positional argument', $node);
             } else {
-                $l = $this->lookupLocal($arg);
+                $l = $this->localPlace($arg);
                 if ($l === null) throw $this->err("cannot find value `$arg` in this scope", $node);
-                $op = $this->borrowArg(new Place($l));
+                $op = $this->borrowArg($l);
             }
             if ($lit !== '') { $pieces[] = $lit; $lit = ''; }
             $pieces[] = [$op, $fmtSpec];

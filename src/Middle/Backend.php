@@ -96,6 +96,7 @@ final class Backend {
             $t instanceof TyTuple => $this->structLayout($t->elems),
             $t instanceof TyArray => ($el = $this->layout($t->elem)) ? new Layout($el->size * $t->len, $el->align) : null,
             $t instanceof TyAdt => $this->adtLayout($t),
+            $t instanceof TyClosure => $this->structLayout(array_slice($t->args, $this->lower->closureInfo[$t->def->id]['nparent'])),
             default => throw $this->ice("no layout for `$t`"),
         };
         return $this->layouts[$t->key] = $l;
@@ -371,6 +372,10 @@ final class Backend {
                     $a->store(Asm::RDI, 0, Asm::RAX, 4);
                 }
                 break;
+            case 'closure':
+                $tys = array_slice($t->args, $this->lower->closureInfo[$t->def->id]['nparent']);
+                $offs = $lay->fields;
+                break;
             default:
                 throw new RustError("The aggregate {$kind[0]} is not supported yet");
         }
@@ -635,6 +640,22 @@ final class Backend {
             $this->intrinsicCall($callee[1], $ops, $dest, array_map(fn($t) => $this->ty($t), $callee[2] ?? []));
             return;
         }
+        if ($callee[0] === 'dyncall') {
+            // calling a value: a closure (its body gets the environment
+            // pointer first), a function item, or a function pointer
+            $ft = $this->opTy($callee[1])->inner;
+            if ($ft instanceof TyClosure) {
+                $n = $this->lower->closureInfo[$ft->def->id]['nparent'];
+                $ops = [$callee[1], ...$ops];
+                $callee = ['fn', $ft->def, array_slice($ft->args, 0, $n)];
+            } elseif ($ft instanceof TyFnDef) {
+                $callee = [$ft->def->parent?->kind === 'trait' ? 'method' : 'fn', $ft->def, $ft->args];
+            } elseif ($ft instanceof TyFnPtr) {
+                $callee = ['ptrat', $callee[1]];
+            } else {
+                throw $this->ice("calling a value of type `$ft`");
+            }
+        }
         $sizes = [];
         $total = 0;
         foreach ($ops as $op) {
@@ -651,8 +672,9 @@ final class Backend {
             $this->copyTo($op, $this->opTy($op));
             $a->addImm(Asm::RSP, 16);
         }
-        if ($callee[0] === 'ptr') {
+        if ($callee[0] === 'ptr' || $callee[0] === 'ptrat') {
             $this->load($callee[1], Asm::RAX);
+            if ($callee[0] === 'ptrat') $a->load(Asm::RAX, Asm::RAX, 0);
             $a->push(Asm::RAX);
             $this->addr($dest);
             $a->pop(Asm::R11);

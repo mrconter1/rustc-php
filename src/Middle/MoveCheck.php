@@ -55,7 +55,7 @@ final class MoveCheck {
         $t = $bb->term;
         if ($t[0] === 'switch') $this->operand($t[1], $state, $report);
         if ($t[0] === 'call') {
-            if ($t[1][0] === 'ptr') $this->operand($t[1][1], $state, $report);
+            if ($t[1][0] === 'ptr' || $t[1][0] === 'dyncall') $this->operand($t[1][1], $state, $report);
             foreach ($t[2] as $op) $this->operand($op, $state, $report);
             $this->reinit($t[3], $state);
         }

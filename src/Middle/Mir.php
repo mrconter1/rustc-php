@@ -145,6 +145,7 @@ final class Body {
             'method' => "<{$c[2]}>::{$c[1]->name}",
             'intrinsic' => "intrinsic {$c[1]}",
             'ptr' => '(*' . self::operandText($c[1]) . ')',
+            'dyncall' => '(call *' . self::operandText($c[1]) . ')',
         };
     }
 }

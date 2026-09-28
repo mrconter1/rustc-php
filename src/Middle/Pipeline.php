@@ -52,6 +52,15 @@ final class Pipeline {
     // Records #[derive(..)] names on structs and enums (the attribute token
     // spans need the token array).
     private static function annotate(array &$node, array $tokens): void {
+        // `fn f(x: impl Tr)` is `fn f<I: Tr>(x: I)` with an unnameable I
+        if (($node['k'] ?? null) === 'Fn') {
+            foreach ($node['params'] as $i => $p) {
+                if ($p['k'] !== 'Param' || ($p['type']['k'] ?? null) !== 'ImplTrait') continue;
+                $name = 'impl#' . $i;
+                $node['generics'][] = ['k' => 'TypeParam', 'attrs' => [], 'name' => $name, 'bounds' => $p['type']['bounds'], 'default' => null];
+                $node['params'][$i]['type'] = ['k' => 'PathType', 'path' => ['k' => 'Path', 'global' => false, 'segs' => [['name' => $name]]], 'l' => $p['type']['l'] ?? null];
+            }
+        }
         if (isset($node['k']) && in_array($node['k'], ['Struct', 'Enum', 'Union'], true)) {
             $names = [];
             foreach ($node['attrs'] ?? [] as $a) {
