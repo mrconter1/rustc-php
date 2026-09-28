@@ -146,7 +146,13 @@ trait CodeGenTypes {
             if (str_starts_with($inner_type, '&')) return substr($inner_type, 1);
             return $inner_type;
         }
-        if ($expr instanceof BinaryOpNode) return 'i32';
+        if ($expr instanceof BinaryOpNode) {
+            if (in_array($expr->op, ['==', '!=', '<', '>', '<=', '>=', '&&', '||'], true)) return 'bool';
+            return 'i32';
+        }
+        if ($expr instanceof UnaryOpNode) {
+            return $expr->op === '!' && $this->exprType($expr->operand) === 'bool' ? 'bool' : 'i32';
+        }
         if ($expr instanceof IndexNode) {
             $obj_type = $this->exprType($expr->object);
             if ($obj_type === '&str' || $obj_type === '&mut str' || $obj_type === 'str') return 'i32';

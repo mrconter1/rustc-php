@@ -338,6 +338,8 @@ trait CodeGenStmt {
                 $this->generateExpr($part);
                 if ($type === 'String' || $type === '&str' || $type === '&mut str' || $type === 'str') {
                     $this->emitPrintString();
+                } elseif ($type === 'bool') {
+                    $this->emitPrintBool();
                 } else {
                     $this->emitPrintInt();
                 }
@@ -361,6 +363,17 @@ trait CodeGenStmt {
         $this->asm->mov_imm32(X86::RAX, 1);
         $this->asm->mov_imm32(X86::RDI, 1);
         $this->asm->syscall();
+    }
+
+    // Rust prints a bool as `true` / `false`, not as 1 / 0.
+    private function emitPrintBool(): void {
+        $this->asm->test(X86::RAX, X86::RAX);
+        $jz_patch = $this->asm->jz_rel32();
+        $this->emitWriteString('true');
+        $jmp_patch = $this->asm->jmp_rel32();
+        $this->asm->patch32($jz_patch, $this->asm->pos() - $jz_patch - 4);
+        $this->emitWriteString('false');
+        $this->asm->patch32($jmp_patch, $this->asm->pos() - $jmp_patch - 4);
     }
 
     private function emitPrintInt(): void {
