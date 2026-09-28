@@ -10,6 +10,14 @@ require_once __DIR__ . '/src/OwnershipChecker.php';
 require_once __DIR__ . '/src/CodeGen/CodeGen.php';
 require_once __DIR__ . '/src/Elf.php';
 
+// A PHP warning means the compiler read something that was not there; never
+// write a binary after one.
+set_error_handler(function (int $level, string $message, string $file, int $line): bool {
+    if (!(error_reporting() & $level)) return false;
+    fwrite(STDERR, "Internal compiler error: PHP warning: $message at " . basename($file) . ":$line\n");
+    exit(2);
+});
+
 if ($argc < 2) {
     fwrite(STDERR, "Usage: php rustc.php <input.rs> [-o <output>]\n");
     exit(1);

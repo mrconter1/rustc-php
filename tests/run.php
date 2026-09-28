@@ -7,6 +7,13 @@ $src_dir    = __DIR__ . '/../src';
 // On Windows they must sit in the working directory for `wsl ./name` to find them.
 const NATIVE = PHP_OS_FAMILY === 'Linux';
 
+// A PHP warning or notice inside the compiler means it read something that was
+// not there, so the output cannot be trusted. Make it fail the test it happened in.
+set_error_handler(function (int $level, string $message, string $file, int $line): bool {
+    if (!(error_reporting() & $level)) return false; // silenced with @
+    throw new ErrorException("PHP warning: $message at " . basename($file) . ":$line", 0, $level, $file, $line);
+});
+
 // Usage: php tests/run.php [-j N]
 // Tests are split round-robin across N worker processes (default: one per core).
 // A worker is this same script started with --worker <index> <count>.
