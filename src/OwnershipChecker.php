@@ -19,6 +19,9 @@ class OwnershipChecker {
         return $this->atLocation($node->line, isset($node->column) ? $node->column : 1);
     }
     private ?string $current_return_type = null;
+    // What the trailing expression of the block being checked must be, when
+    // known: the return type for a function body's final value, else null.
+    private ?string $tail_type = null;
     private ?string $current_module = null;
 
     private function tupleElementTypes(string $type): ?array {
@@ -321,6 +324,7 @@ class OwnershipChecker {
     private function checkFunction(FunctionNode $fn, ?string $struct_name = null): void {
         $this->vars = [];
         $this->current_return_type = $fn->return_type;
+        $this->tail_type = $fn->return_type;
         $this->current_module = $fn->module;
         foreach ($fn->params as $param) {
             $type = $param['type'];
@@ -389,14 +393,32 @@ class OwnershipChecker {
         }
     }
 
+    // Only the last statement of a block is in tail position; anything before
+    // it produces no value, so its nested tails have no expected type.
     private function checkBody(array $stmts): void {
-        foreach ($stmts as $stmt) {
+        $tail_type = $this->tail_type;
+        $last = count($stmts) - 1;
+        foreach (array_values($stmts) as $i => $stmt) {
+            $this->tail_type = $i === $last ? $tail_type : null;
             $this->checkStmt($stmt);
+        }
+        $this->tail_type = $tail_type;
+    }
+
+    // Checks a loop body or a value-position block whose tail type is unknown.
+    private function checkWithoutTailType(callable $check): void {
+        $saved = $this->tail_type;
+        $this->tail_type = null;
+        try {
+            $check();
+        } finally {
+            $this->tail_type = $saved;
         }
     }
 
     private function checkStmt(mixed $stmt): void {
         if ($stmt instanceof LetNode) {
+            $this->expectType($stmt->value, $stmt->type_name);
             $this->checkExpr($stmt->value);
 
             $expr_type = $this->exprType($stmt->value);
@@ -478,6 +500,7 @@ class OwnershipChecker {
                 );
             }
 
+            $this->expectType($stmt->value, $var['type']);
             $this->checkExpr($stmt->value);
 
             $expr_type = $this->exprType($stmt->value);
@@ -605,14 +628,20 @@ class OwnershipChecker {
 
         if ($stmt instanceof ReturnNode) {
             if ($stmt->value !== null) {
+                // An explicit return must match the function's return type. A
+                // trailing expression is its block's value: it must match only
+                // what that block is known to produce (tail_type), which is the
+                // return type for the function's own final value.
+                $expected = $stmt->is_tail ? $this->tail_type : $this->current_return_type;
+                $this->expectType($stmt->value, $expected);
                 $this->checkExpr($stmt->value);
                 $this->consume($stmt->value, 'the return value', $stmt->line);
 
-                if ($this->current_return_type !== null) {
+                if ($expected !== null) {
                     $expr_type = $this->exprType($stmt->value);
-                    if ($expr_type !== $this->current_return_type && !$this->integerTypesCompatible($this->current_return_type, $expr_type)) {
+                    if ($expr_type !== $expected && !$this->integerTypesCompatible($expected, $expr_type)) {
                         throw new RuntimeException(
-                            "Type mismatch: expected return type '{$this->current_return_type}', got '$expr_type'" . $this->loc($stmt) . ""
+                            "Type mismatch: expected return type '$expected', got '$expr_type'" . $this->loc($stmt) . ""
                         );
                     }
                 }
@@ -637,7 +666,7 @@ class OwnershipChecker {
         if ($stmt instanceof WhileNode) {
             $this->checkExpr($stmt->condition);
             $saved = $this->vars;
-            $this->checkBody($stmt->body);
+            $this->checkWithoutTailType(fn() => $this->checkBody($stmt->body));
             $this->vars = $this->mergeStates($saved, $this->vars);
             return;
         }
@@ -717,14 +746,14 @@ class OwnershipChecker {
                     'moved_line' => null,
                 ];
             }
-            $this->checkBody($stmt->body);
+            $this->checkWithoutTailType(fn() => $this->checkBody($stmt->body));
             $this->vars = $this->mergeStates($saved, $this->vars);
             return;
         }
 
         if ($stmt instanceof LoopNode) {
             $saved = $this->vars;
-            $this->checkBody($stmt->body);
+            $this->checkWithoutTailType(fn() => $this->checkBody($stmt->body));
             $this->vars = $this->mergeStates($saved, $this->vars);
             return;
         }
@@ -820,7 +849,9 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
 
         if ($expr instanceof StructLitNode) {
+            $field_types = array_column($this->struct_defs[$expr->struct_name]['fields'] ?? [], 'type', 'name');
             foreach ($expr->fields as $f) {
+                $this->expectType($f['value'], $field_types[$f['name']] ?? null);
                 $this->checkExpr($f['value']);
                 $this->consume($f['value'], "field {$f['name']} of {$expr->struct_name}", $expr->line);
             }
@@ -863,7 +894,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
 
         if ($expr instanceof MatchNode) {
-            $this->checkStmt($expr);
+            $this->checkWithoutTailType(fn() => $this->checkStmt($expr));
             return;
         }
 
@@ -923,19 +954,21 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
 
         if ($expr instanceof IfNode) {
-            $this->checkStmt($expr);
+            $this->checkWithoutTailType(fn() => $this->checkStmt($expr));
             return;
         }
 
         if ($expr instanceof IfLetNode) {
-            $this->checkStmt($expr);
+            $this->checkWithoutTailType(fn() => $this->checkStmt($expr));
             return;
         }
 
         if ($expr instanceof CallNode) {
             // Arguments are evaluated left to right and passed by value, so
             // `f(s, s)` uses `s` after moving it.
-            foreach ($expr->args as $arg) {
+            $param_types = array_column($this->func_sigs[$expr->name]['params'] ?? [], 'type');
+            foreach ($expr->args as $i => $arg) {
+                $this->expectType($arg, $param_types[$i] ?? null);
                 $this->checkExpr($arg);
                 $this->consume($arg, "call to {$expr->name}", $expr->line);
             }
@@ -983,7 +1016,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                     );
                 }
                 foreach ($expr->args as $i => $arg) {
-                    $arg_type = $this->exprType($arg);
+                    $arg_type = $this->argType($arg);
                     $param_type = $sig['params'][$i]['type'];
                     if ($arg_type !== $param_type && !$this->integerTypesCompatible($param_type, $arg_type)) {
                         throw new RuntimeException(
@@ -1032,7 +1065,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
             }
 
             foreach ($expr->args as $i => $arg) {
-                $arg_type = $this->exprType($arg);
+                $arg_type = $this->argType($arg);
                 $param_type = str_replace('self', $base_type, $sig['params'][$i + 1]['type']);
                 if ($arg_type !== $param_type && !$this->integerTypesCompatible($param_type, $arg_type)) {
                     throw new RuntimeException("Type mismatch: argument " . ($i + 1) . " of '{$expr->method_name}' expects '$param_type', got '$arg_type'" . $this->loc($expr) . "");
@@ -1049,6 +1082,35 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 }
             }
             return;
+        }
+    }
+
+    // Gives a bare `None` / `Some(x)` / `Ok(x)` / `Err(e)` its concrete type
+    // from what the context expects (a let annotation, a return type, a
+    // parameter), looking through if/match branches to their tail values.
+    // A variant that already has a concrete type is left alone.
+    private function expectType(mixed $expr, ?string $type): void {
+        if ($type === null) return;
+        if ($expr instanceof EnumVariantNode) {
+            $wanted = ['Option' => 'Option<', 'Result' => 'Result<'][$expr->enum_name] ?? null;
+            if ($wanted !== null && str_starts_with($type, $wanted)) {
+                $this->registerBuiltinEnumIf($type);
+                $expr->enum_name = $type;
+            }
+            return;
+        }
+        $bodies = [];
+        if ($expr instanceof IfNode || $expr instanceof IfLetNode) {
+            $bodies = [$expr->then_body, $expr->else_body ?? []];
+        } elseif ($expr instanceof MatchNode) {
+            foreach ($expr->arms as $arm) $bodies[] = $arm->body;
+        }
+        foreach ($bodies as $body) {
+            $last = end($body);
+            if ($last instanceof ReturnNode && $last->value !== null) $this->expectType($last->value, $type);
+            if ($last instanceof IfNode || $last instanceof IfLetNode || $last instanceof MatchNode) {
+                $this->expectType($last, $type);
+            }
         }
     }
 
@@ -1106,6 +1168,18 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
             return $this->referenceBehind($object);
         }
         return null;
+    }
+
+    // The type an argument is passed as. A variable holding `&T` is passed as
+    // `&T`, while exprType would report `T` for it (which suits field access).
+    // An exact reference match is used when the parameter wants one; other
+    // callers compare against exprType as before.
+    private function argType(mixed $arg): string {
+        if ($arg instanceof IdentNode && isset($this->vars[$arg->name])) {
+            $declared = $this->vars[$arg->name]['type'];
+            if (str_starts_with($declared, '&')) return $declared;
+        }
+        return $this->exprType($arg);
     }
 
     // The declared type of a variable (exprType strips references from names).
@@ -1259,7 +1333,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 if ($inner === '&String' || $inner === '&mut String') return '&str';
                 return $prefix . $inner;
             }
-            return $prefix . 'i32';
+            return $prefix . $this->exprType($expr->operand);
         }
         if ($expr instanceof DerefNode) {
             $inner_type = $this->exprType($expr->operand);

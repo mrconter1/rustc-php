@@ -211,6 +211,18 @@ class Parser {
             } elseif ($pat_token->type === Token::INT_LIT) {
                 $this->pos++;
                 $int_lit = $pat_token->value;
+            } elseif ($pat_token->type === Token::IDENT
+                && in_array($pat_token->value, ['Some', 'None', 'Ok', 'Err'], true)
+                && ($this->tokens[$this->pos + 1] ?? null)?->type !== Token::DCOLON) {
+                // The prelude variants need no `Option::` / `Result::` path;
+                // the enum comes from the type of the value being matched.
+                $this->pos++;
+                $variant_name = $pat_token->value;
+                if ($this->check(Token::LPAREN)) {
+                    $this->pos++;
+                    $binding = $this->expect(Token::IDENT)->value;
+                    $this->expect(Token::RPAREN);
+                }
             } else {
                 $enum_name    = $this->expect(Token::IDENT)->value;
                 if ($this->check(Token::DCOLON) && ($enum_name === 'Option' || $enum_name === 'Result')) {
@@ -242,9 +254,13 @@ class Parser {
 
             if ($this->check(Token::LBRACE)) {
                 $body = $this->parseBlock();
+            } elseif ($this->check(Token::MACRO)) {
+                // `Ok(v) => println!("{}", v),`: a unit-valued arm.
+                $body = [$this->parseMacroCall(false)];
+                if ($this->check(Token::COMMA)) $this->pos++;
             } else {
                 $expr = $this->parseExpr();
-                $body = [new ReturnNode($expr, $expr->line)];
+                $body = [new ReturnNode($expr, $expr->line, true)];
                 if ($this->check(Token::COMMA)) $this->pos++;
             }
 
@@ -558,27 +574,29 @@ class Parser {
         }
 
         if ($this->check(Token::RBRACE)) {
-            return new ReturnNode($expr, $expr->line);
+            return new ReturnNode($expr, $expr->line, true);
         }
 
         $this->expect(Token::SEMICOLON);
         return new ExprStmtNode($expr, $expr->line);
     }
 
-    private function parseMacroCall(): mixed {
+    // $statement: the call ends in `;`, as a statement does; a match arm has
+    // none.
+    private function parseMacroCall(bool $statement = true): mixed {
         $token = $this->expect(Token::MACRO);
         if ($token->value !== 'println') {
             throw new RuntimeException("Unknown macro '{$token->value}!' at " . $token->location());
         }
-        return $this->parsePrintln($token->line);
+        return $this->parsePrintln($token->line, $statement);
     }
 
-    private function parsePrintln(int $line): PrintlnNode {
+    private function parsePrintln(int $line, bool $statement = true): PrintlnNode {
         $this->expect(Token::LPAREN);
 
         if ($this->check(Token::RPAREN)) {
             $this->expect(Token::RPAREN);
-            $this->expect(Token::SEMICOLON);
+            if ($statement) $this->expect(Token::SEMICOLON);
             return new PrintlnNode(["\n"], $line);
         }
 
@@ -591,7 +609,7 @@ class Parser {
         }
 
         $this->expect(Token::RPAREN);
-        $this->expect(Token::SEMICOLON);
+        if ($statement) $this->expect(Token::SEMICOLON);
 
         $format_parts = explode('{}', $format);
         $expected_args = count($format_parts) - 1;
@@ -951,6 +969,25 @@ class Parser {
                 $this->expect(Token::RPAREN);
                 return new SizeOfNode($inner_type, $token->line);
             }
+            // Prelude variants without a path: `Some(x)`, `Ok(x)`, `Err(e)`,
+            // `None`. Which Option/Result they are is settled by the checker
+            // from the expected type or the payload.
+            if ($token->type === Token::IDENT && !$this->check(Token::DCOLON)) {
+                $prelude = ['Some' => 'Option', 'None' => 'Option', 'Ok' => 'Result', 'Err' => 'Result'];
+                $enum = $prelude[$token->value] ?? null;
+                if ($enum !== null && ($token->value === 'None') !== $this->check(Token::LPAREN)) {
+                    $args = [];
+                    if ($this->check(Token::LPAREN)) {
+                        $this->pos++;
+                        while (!$this->check(Token::RPAREN)) {
+                            $args[] = $this->parseExpr();
+                            if ($this->check(Token::COMMA)) $this->pos++;
+                        }
+                        $this->expect(Token::RPAREN);
+                    }
+                    return new EnumVariantNode($enum, $token->value, $args, $token->line);
+                }
+            }
             $builtin_enum_type = $this->tryParseBuiltinEnumType($token->value);
             if ($builtin_enum_type !== null) {
                 $this->expect(Token::DCOLON);
@@ -1144,7 +1181,7 @@ class Parser {
             $body = $this->parseBlock();
         } else {
             $expr = $this->parseExpr();
-            $body = [new ReturnNode($expr, $expr->line)];
+            $body = [new ReturnNode($expr, $expr->line, true)];
         }
         return new ClosureNode([], $body, $line);
     }
@@ -1167,7 +1204,7 @@ class Parser {
             $body = $this->parseBlock();
         } else {
             $expr = $this->parseExpr();
-            $body = [new ReturnNode($expr, $expr->line)];
+            $body = [new ReturnNode($expr, $expr->line, true)];
         }
         return new ClosureNode($params, $body, $line);
     }

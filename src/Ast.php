@@ -220,7 +220,12 @@ class FunctionNode {
 class ReturnNode {
     public mixed $value;
     public int   $line;
-    public function __construct(mixed $value, int $line) {
+    // true for a block's trailing expression (`{ ...; x }`, `=> x`, `|a| x`),
+    // which is the value of that block; false for an explicit `return x;`,
+    // which leaves the function.
+    public bool  $is_tail;
+    public function __construct(mixed $value, int $line, bool $is_tail = false) {
+        $this->is_tail = $is_tail;
         $this->value = $value;
         $this->line  = $line;
     }

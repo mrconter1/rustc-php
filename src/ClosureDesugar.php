@@ -116,7 +116,7 @@ class ClosureDesugar {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->rewriteExpr($stmt->value, $scope, $closure_vars) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
 
@@ -525,7 +525,7 @@ class ClosureDesugar {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->rewriteClosureExpr($stmt->value, $captures, $lb) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {

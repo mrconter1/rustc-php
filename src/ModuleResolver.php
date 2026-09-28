@@ -520,7 +520,7 @@ class ModuleResolver {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->rewriteExpr($stmt->value, $name_map, $prefix) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {

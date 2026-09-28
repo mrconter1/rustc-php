@@ -582,7 +582,9 @@ trait CodeGenExpr {
         $n = count($stmts);
         for ($i = 0; $i < $n; $i++) {
             $stmt = $stmts[$i];
-            if ($i === $n - 1 && $stmt instanceof ReturnNode && $stmt->value !== null) {
+            // A trailing expression is the block's value; an explicit
+            // `return x;` still leaves the function, even as the last statement.
+            if ($i === $n - 1 && $stmt instanceof ReturnNode && $stmt->value !== null && $stmt->is_tail) {
                 $this->generateExpr($stmt->value);
             } elseif ($i === $n - 1 && $stmt instanceof IfNode) {
                 $this->generateIfExpr($stmt);

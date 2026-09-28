@@ -667,7 +667,7 @@ class Monomorphizer {
             return new AssignNode($stmt->name, $this->rewriteExprForClosure($stmt->value, $param_name_to_call), $stmt->line);
         }
         if ($stmt instanceof ReturnNode) {
-            return new ReturnNode($stmt->value !== null ? $this->rewriteExprForClosure($stmt->value, $param_name_to_call) : null, $stmt->line);
+            return new ReturnNode($stmt->value !== null ? $this->rewriteExprForClosure($stmt->value, $param_name_to_call) : null, $stmt->line, $stmt->is_tail);
         }
         if ($stmt instanceof ExprStmtNode) {
             return new ExprStmtNode($this->rewriteExprForClosure($stmt->expr, $param_name_to_call), $stmt->line);
@@ -953,7 +953,7 @@ class Monomorphizer {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->substituteExpr($stmt->value, $map) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {
@@ -1189,7 +1189,7 @@ class Monomorphizer {
         }
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
-                $stmt->value !== null ? $this->rewriteExpr($stmt->value, null) : null, $stmt->line
+                $stmt->value !== null ? $this->rewriteExpr($stmt->value, null) : null, $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {

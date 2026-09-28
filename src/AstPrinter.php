@@ -129,12 +129,10 @@ class AstPrinter {
                      . ' = ' . $this->expr($s->value) . ';';
             case $s instanceof ReturnNode:
                 if ($s->value === null) return 'return;';
-                // The parser turns both `return x;` and a trailing `x` into a
-                // ReturnNode. Print the trailing form where it reparses as one:
-                // a statement that starts with `if` or `match` would not.
-                $starts_as_statement = $s->value instanceof IfNode || $s->value instanceof IfLetNode
-                                    || $s->value instanceof MatchNode;
-                if ($is_last && !$starts_as_statement) return $this->expr($s->value);
+                // A trailing expression prints bare, an explicit return as one.
+                // (A trailing if/match only occurs as a match arm or closure
+                // body, which print in expression form; see singleTail.)
+                if ($s->is_tail) return $this->expr($s->value);
                 return 'return ' . $this->expr($s->value) . ';';
             case $s instanceof ExprStmtNode:
                 return $this->expr($s->expr) . ';';
@@ -270,7 +268,9 @@ class AstPrinter {
             case $e instanceof ClosureNode:
                 $params = array_map(fn($p) => "{$p['name']}: {$p['type']}", $e->params);
                 $head   = $params ? '|' . implode(', ', $params) . '|' : '||';
-                return ["$head " . $this->block($e->body), self::PREC_RANGE];
+                $tail   = $this->singleTail($e->body);
+                $body   = $tail !== null ? $this->expr($tail) : $this->block($e->body);
+                return ["$head $body", self::PREC_RANGE];
 
             case $e instanceof IfNode:
                 $text = 'if ' . $this->expr($e->condition) . ' ' . $this->block($e->then_body);
@@ -304,6 +304,15 @@ class AstPrinter {
         return implode(', ', array_map(fn($a) => $this->expr($a), $args));
     }
 
+    // A body that is just a trailing expression (`=> x,`, `|a| x`) prints in
+    // that form, which is how the parser builds it.
+    private function singleTail(array $body): mixed {
+        if (count($body) === 1 && $body[0] instanceof ReturnNode && $body[0]->is_tail && $body[0]->value !== null) {
+            return $body[0]->value;
+        }
+        return null;
+    }
+
     private function elseBranch(?array $else_body): string {
         if ($else_body === null) return '';
         // `else if` is stored as an else block holding one if statement.
@@ -322,10 +331,13 @@ class AstPrinter {
             } elseif ($arm->int_lit !== null) {
                 $pat = (string)$arm->int_lit;
             } else {
-                $pat = $this->enumPath($arm->enum_name) . "::{$arm->variant_name}"
-                     . ($arm->binding !== null ? "({$arm->binding})" : '');
+                $path = $arm->enum_name !== null
+                    ? $this->enumPath($arm->enum_name) . "::{$arm->variant_name}"
+                    : $arm->variant_name; // `Some(v)`, `None`, `Ok(x)`, `Err(e)`
+                $pat = $path . ($arm->binding !== null ? "({$arm->binding})" : '');
             }
-            $arms[] = "$pat => " . $this->block($arm->body);
+            $tail   = $this->singleTail($arm->body);
+            $arms[] = $tail !== null ? "$pat => " . $this->expr($tail) . ',' : "$pat => " . $this->block($arm->body);
         }
         $this->depth--;
         return 'match ' . $this->expr($m->subject) . " {\n" . $this->indentBlock($arms, $this->depth + 1)
