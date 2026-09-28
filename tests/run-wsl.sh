@@ -51,6 +51,8 @@ if [ "${1:-}" = "--all" ]; then
     (cd "$dest" && php tools/macro-oracle.php | tail -n 1) || status=1
     echo; echo "== all of core expanded vs rustc"
     (cd "$dest" && php tools/core-macro-oracle.php) || status=1
+    echo; echo "== random programs vs rustc"
+    (cd "$dest" && php tools/diff-fuzz.php 100 9) || status=1
     exit $status
 fi
 

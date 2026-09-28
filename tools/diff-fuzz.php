@@ -1,0 +1,172 @@
+<?php
+// Differential testing of the whole compiler against rustc: random programs
+// in the supported subset are compiled and run by both, and their output and
+// exit code must match.
+//
+//   php tools/diff-fuzz.php [count] [seed]      (Linux / WSL; needs rustc 1.74.0)
+//
+// Programs use i32 arithmetic (+ - * / %), let bindings, if/else, while
+// loops, function calls and println!. Every arithmetic result is reduced
+// `% 10007`, so no product can overflow i32 (rustc's debug build panics on
+// overflow, this compiler wraps), and every divisor is forced into 1..=7.
+// rustc results are cached by program text in ~/.cache/rustc-php-oracle.
+
+require_once __DIR__ . '/../src/ModuleResolver.php';
+require_once __DIR__ . '/../src/ForLoopDesugar.php';
+require_once __DIR__ . '/../src/ClosureDesugar.php';
+require_once __DIR__ . '/../src/Monomorphizer.php';
+require_once __DIR__ . '/../src/OwnershipChecker.php';
+require_once __DIR__ . '/../src/CodeGen/CodeGen.php';
+require_once __DIR__ . '/../src/Elf.php';
+
+$count = (int)($argv[1] ?? 40);
+$seed  = (int)($argv[2] ?? 1);
+$rustc = getenv('RUSTC') ?: getenv('HOME') . '/.cargo/bin/rustc';
+$cache = (getenv('XDG_CACHE_HOME') ?: getenv('HOME') . '/.cache') . '/rustc-php-oracle';
+@mkdir($cache, 0777, true);
+$work = sys_get_temp_dir() . '/diff-fuzz-' . getmypid();
+@mkdir($work);
+
+mt_srand($seed);
+$failures = 0;
+$start = hrtime(true);
+for ($i = 0; $i < $count; $i++) {
+    $program = (new ProgramGen())->program();
+    $theirs = rustcRun($program, $rustc, $cache, $work);
+    $ours = oursRun($program, $work);
+    if ($theirs !== $ours) {
+        $failures++;
+        $file = "$work/failing-$i.rs";
+        file_put_contents($file, $program);
+        echo "DIFFER  program #$i (seed $seed), saved as $file\n";
+        echo "  rustc: " . json_encode($theirs) . "\n  ours:  " . json_encode($ours) . "\n";
+        if ($failures >= 3) break;
+    }
+}
+printf("%d random programs, %d differ from rustc (%.1fs)\n", $i === $count ? $count : $i + 1, $failures,
+       (hrtime(true) - $start) / 1e9);
+if (!$failures) exec('rm -rf ' . escapeshellarg($work));
+exit($failures ? 1 : 0);
+
+// [stdout lines, exit code] from rustc, cached.
+function rustcRun(string $program, string $rustc, string $cache, string $work): array {
+    $key = "$cache/fuzz-" . sha1($program) . '.json';
+    if (file_exists($key)) return json_decode(file_get_contents($key), true);
+    file_put_contents("$work/r.rs", $program);
+    exec(escapeshellarg($rustc) . ' --edition 2021 -o ' . escapeshellarg("$work/r") . ' '
+         . escapeshellarg("$work/r.rs") . ' 2>&1', $out, $code);
+    if ($code !== 0) {
+        $result = ['rustc could not compile it: ' . implode(' ', array_slice($out, 0, 3)), -1];
+    } else {
+        $lines = [];
+        exec('timeout 10 ' . escapeshellarg("$work/r"), $lines, $exit);
+        $result = [$lines, $exit];
+    }
+    file_put_contents($key, json_encode($result));
+    return $result;
+}
+
+function oursRun(string $program, string $work): array {
+    file_put_contents("$work/o.rs", $program);
+    try {
+        $ast = (new ModuleResolver())->resolve("$work/o.rs");
+        $ast = (new ForLoopDesugar())->desugar($ast);
+        $ast = (new ClosureDesugar())->desugar($ast);
+        $ast = (new Monomorphizer())->monomorphize($ast);
+        (new OwnershipChecker())->check($ast);
+        $code = (new CodeGen())->generate($ast, Elf::LOAD_ADDR + Elf::CODE_OFFSET);
+        (new Elf($code))->write("$work/o");
+    } catch (Throwable $e) {
+        return ['we could not compile it: ' . $e->getMessage(), -1];
+    }
+    chmod("$work/o", 0755);
+    $lines = [];
+    exec('timeout 10 ' . escapeshellarg("$work/o"), $lines, $exit);
+    return [$lines, $exit];
+}
+
+// Random programs over i32 that both compilers must agree on.
+class ProgramGen {
+    private array $vars = [];
+
+    public function program(): string {
+        $fns = [];
+        $nfn = mt_rand(1, 3);
+        for ($f = 0; $f < $nfn; $f++) $fns[] = $this->function("f$f", $f);
+        $main = "fn main() {\n";
+        $calls = [];
+        for ($k = 0; $k < mt_rand(2, 4); $k++) {
+            $fn = 'f' . mt_rand(0, $nfn - 1);
+            $calls[] = "    println!(\"{}\", $fn(" . mt_rand(-40, 40) . ", " . mt_rand(-40, 40) . "));\n";
+        }
+        $main .= implode('', $calls);
+        $main .= "}\n";
+        return implode("\n", $fns) . "\n" . $main;
+    }
+
+    // fn fN(a: i32, b: i32) -> i32, which may call earlier functions.
+    private function function(string $name, int $index): string {
+        $this->vars = ['a', 'b'];
+        $body = '';
+        $n = mt_rand(1, 4);
+        for ($s = 0; $s < $n; $s++) $body .= $this->statement(2, $index);
+        $body .= '    ' . $this->expr(2, $index) . "\n";
+        return "fn $name(a: i32, b: i32) -> i32 {\n$body}\n";
+    }
+
+    private function statement(int $depth, int $fn_index): string {
+        switch (mt_rand(0, 2)) {
+            case 0:
+                $v = 'v' . count($this->vars);
+                $line = "    let mut $v = " . $this->expr($depth, $fn_index) . ";\n";
+                $this->vars[] = $v;
+                return $line;
+            case 1:
+                $mutable = array_values(array_filter($this->vars, fn($v) => $v[0] === 'v'));
+                if (!$mutable) return $this->statement($depth, $fn_index);
+                $v = $mutable[mt_rand(0, count($mutable) - 1)];
+                $cond = $this->cond($fn_index);
+                return "    if $cond {\n        $v = " . $this->expr($depth, $fn_index) . ";\n    } else {\n        $v = "
+                     . $this->expr($depth, $fn_index) . ";\n    }\n";
+            default:
+                $mutable = array_values(array_filter($this->vars, fn($v) => $v[0] === 'v'));
+                if (!$mutable) return $this->statement($depth, $fn_index);
+                $v = $mutable[mt_rand(0, count($mutable) - 1)];
+                $i = 'i' . count($this->vars);
+                $limit = mt_rand(1, 6);
+                return "    let mut $i = 0;\n    while $i < $limit {\n        $v = " . $this->expr($depth, $fn_index)
+                     . ";\n        $i = $i + 1;\n    }\n";
+        }
+    }
+
+    private function cond(int $fn_index): string {
+        $ops = ['<', '>', '<=', '>=', '==', '!='];
+        $c = $this->expr(1, $fn_index) . ' ' . $ops[mt_rand(0, 5)] . ' ' . $this->expr(1, $fn_index);
+        if (mt_rand(0, 3) === 0) $c = "$c && " . $this->expr(1, $fn_index) . ' < ' . mt_rand(-20, 20);
+        return $c;
+    }
+
+    // Always within (-10007, 10007), so a product of two cannot overflow.
+    private function expr(int $depth, int $fn_index): string {
+        if ($depth <= 0 || mt_rand(0, 3) === 0) return $this->leaf();
+        $a = $this->expr($depth - 1, $fn_index);
+        $b = $this->expr($depth - 1, $fn_index);
+        switch (mt_rand(0, 6)) {
+            case 0: return "(($a + $b) % 10007)";
+            case 1: return "(($a - $b) % 10007)";
+            case 2: return "(($a * $b) % 10007)";
+            case 3: return "($a / (($b % 7 + 7) % 7 + 1))";
+            case 4: return "($a % (($b % 7 + 7) % 7 + 1))";
+            case 5: return "(-$a)";
+            default:
+                // a call to an earlier function keeps recursion out
+                if ($fn_index > 0) return 'f' . mt_rand(0, $fn_index - 1) . "($a % 100, $b % 100)";
+                return "(($a + $b) % 10007)";
+        }
+    }
+
+    private function leaf(): string {
+        if (mt_rand(0, 1)) return $this->vars[mt_rand(0, count($this->vars) - 1)] . ' % 10007';
+        return (string)mt_rand(-50, 50);
+    }
+}

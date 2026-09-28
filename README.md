@@ -160,7 +160,7 @@ Deliberately not Rust. rustc must reject it.
 
 The run fails on any disagreement, and on any test rustc rejects that is not marked `nonstandard`.
 
-To run everything that guards against regressions (suite, `core` harness, rustc oracle) in one go:
+To run everything that guards against regressions (suite, `core` harness, rustc oracle, macro expansion checks, random programs) in one go:
 
 ```
 wsl bash tests/run-wsl.sh --all
