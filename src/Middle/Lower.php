@@ -1604,12 +1604,20 @@ final class Lower {
     // indexing picks IndexMut.
     private bool $wantMut = false;
 
+    // A place expression: a local, a field, an index, a deref, or one of
+    // those in parentheses (`(*self).as_mut()` must not copy `*self` out).
+    private function isPlaceExpr(array $e): bool {
+        return match ($e['k']) {
+            'Paren' => $this->isPlaceExpr($e['expr']),
+            'Field', 'Index' => true,
+            'Unary' => $e['op'] === '*',
+            'PathExpr' => count($e['path']['segs'] ?? []) === 1 && $this->lookupLocal($e['path']['segs'][0]['name']) !== null,
+            default => false,
+        };
+    }
+
     private function placeOrTemp(array $e, ?Ty $expect): Place {
-        if (in_array($e['k'], ['PathExpr', 'Field', 'Index', 'Paren'], true) || ($e['k'] === 'Unary' && $e['op'] === '*')) {
-            if ($e['k'] !== 'PathExpr' || count($e['path']['segs'] ?? []) !== 1 || $this->lookupLocal($e['path']['segs'][0]['name']) !== null) {
-                if ($e['k'] !== 'Paren' || in_array($e['expr']['k'], ['PathExpr', 'Field', 'Index'], true)) return $this->place($e);
-            }
-        }
+        if ($this->isPlaceExpr($e)) return $this->place($e);
         $this->wantMut = false; // not a place: IndexMut does not reach inside
         $op = $this->expr($e, $expect);
         $t = $this->temp($expect ?? $this->opTy($op));
@@ -1704,7 +1712,15 @@ final class Lower {
             return ['copy', $res];
         }
         $cmp = in_array($op, ['==', '!=', '<', '<=', '>', '>='], true);
-        $a = $this->operandOf($this->expr($e['lhs'], $cmp ? null : $expect));
+        if ($cmp) {
+            // comparisons take their operands by reference (PartialEq::eq(&a, &b)):
+            // evaluate them as places, not by value (which would move them)
+            $pa = $this->placeOrTemp($e['lhs'], null);
+            $at = $this->body->placeTy($pa);
+            $pb = $this->placeOrTemp($e['rhs'], $at);
+            return $this->binOp($op, ['copy', $pa], ['copy', $pb], $at, $this->body->placeTy($pb), $e);
+        }
+        $a = $this->operandOf($this->expr($e['lhs'], $expect));
         $at = $this->opTy($a);
         $shift = $op === '<<' || $op === '>>';
         $b = $this->operandOf($this->expr($e['rhs'], $shift ? null : $at));
