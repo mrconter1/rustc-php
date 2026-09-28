@@ -202,12 +202,14 @@ This runs `tools/expand-core.php`, which expands every non-built-in macro invoca
 
 Roughly in order of impact:
 
-1. User-callable `alloc()` outside the `alloc` crate (heap and `alloc::Vec<T>` are supported)
-2. `f32` / `f64` floating point
-3. The `?` operator (Result is supported; `?` is not)
-4. Closures as function arguments (`fn apply(f: impl Fn(i32) -> i32)`)
-5. Zero-parameter closures (`|| expr`)
-6. Pattern matching beyond single-level enum variants
+1. Type inference beyond the local cases (e.g. `Vec::new()` typed by a later `push`), and a type checker separate from the ownership checker
+2. Pattern matching beyond single-level enum variants: nested, tuple, struct, or- and range patterns, guards
+3. Labeled `break`/`continue` and `break` with a value
+4. `f32` / `f64` floating point
+5. `#[derive]` beyond `Clone`/`Copy`, trait objects (`dyn Trait`), `impl` of generic traits
+6. User-callable `alloc()` outside the `alloc` crate (heap and `alloc::Vec<T>` are supported)
+
+The front end already parses all of these (it parses all of `core`); they stop at lowering with "not supported by the back end yet".
 7. Multi-format `println!` (only `"{}"` with one argument is supported)
 8. Lifetimes (borrow checker is simplified — no lifetime annotations)
 9. Additional signed integer types (`i8`, `i16`, `i64`, `i128`)

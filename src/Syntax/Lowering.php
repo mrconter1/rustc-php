@@ -15,6 +15,7 @@ class Lowering {
     private array $struct_names;
     private array $enum_names;
     private bool $unsafe = false;
+    private ?string $return_type = null; // of the function being lowered, for `?`
     private array $tokens = [];
 
     public function __construct(array $extra_struct_names = [], array $extra_enum_names = []) {
@@ -113,12 +114,13 @@ class Lowering {
             }
             $params[] = ['name' => $p['pat']['name'], 'type' => $this->type($p['type'])];
         }
-        $saved = $this->unsafe;
+        $saved = [$this->unsafe, $this->return_type];
         $this->unsafe = in_array('unsafe', $fn['quals'], true);
+        $this->return_type = $fn['ret'] !== null ? $this->type($fn['ret']) : null;
         try {
             $body = $fn['body'] !== null ? $this->block($fn['body']) : null;
         } finally {
-            $this->unsafe = $saved;
+            [$this->unsafe, $this->return_type] = $saved;
         }
         if ($in_trait) {
             return new FunctionNode($fn['name'], $params, $fn['ret'] !== null ? $this->type($fn['ret']) : null, $body, $fn['l']);
@@ -431,6 +433,28 @@ class Lowering {
                     ? $this->block($e['body'])
                     : [new ReturnNode($inner = $this->expr($e['body']), $inner->line, true)];
                 return new ClosureNode($params, $body, $l);
+            case 'Try':
+                // e? in a fn returning Result:  match e { Ok(v) => v, Err(e) => return Err(e) }
+                //    in a fn returning Option:  match e { Some(v) => v, None => return None }
+                $rt = $this->return_type ?? '';
+                $subject = $this->expr($e['expr']);
+                $v = new IdentNode('__try_value', $l);
+                if (str_starts_with($rt, 'Result<')) {
+                    $err = new EnumVariantNode('Result', 'Err', [new IdentNode('__try_error', $l)], $l);
+                    $arms = [
+                        new MatchArmNode(false, null, 'Ok', '__try_value', [new ReturnNode($v, $l, true)], $l),
+                        new MatchArmNode(false, null, 'Err', '__try_error', [new ReturnNode($err, $l)], $l),
+                    ];
+                } elseif (str_starts_with($rt, 'Option<')) {
+                    $none = new EnumVariantNode('Option', 'None', [], $l);
+                    $arms = [
+                        new MatchArmNode(false, null, 'Some', '__try_value', [new ReturnNode($v, $l, true)], $l),
+                        new MatchArmNode(false, null, 'None', null, [new ReturnNode($none, $l)], $l),
+                    ];
+                } else {
+                    throw self::unsupported('`?` outside a function returning Result or Option', $l);
+                }
+                return new MatchNode($subject, $arms, $l);
             case 'Unsafe':
                 $stmts = $e['block']['stmts'];
                 if (count($stmts) !== 1 || $stmts[0]['k'] !== 'ExprStmt' || $stmts[0]['semi']) {
