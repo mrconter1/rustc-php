@@ -29,6 +29,7 @@ $work = sys_get_temp_dir() . '/diff-fuzz-' . getmypid();
 
 mt_srand($seed);
 $failures = 0;
+$rejected = 0;
 $start = hrtime(true);
 for ($i = 0; $i < $count; $i++) {
     $program = (new ProgramGen())->program();
@@ -37,6 +38,7 @@ for ($i = 0; $i < $count; $i++) {
     // Both rejecting it is agreement too (the generator should not make such
     // programs, but that is its bug, not the compiler's).
     $both_reject = $theirs[1] === -1 && $ours[1] === -1;
+    if ($both_reject) $rejected++;
     if ($theirs !== $ours && !$both_reject) {
         $failures++;
         $file = "$work/failing-$i.rs";
@@ -48,6 +50,8 @@ for ($i = 0; $i < $count; $i++) {
 }
 printf("%d random programs, %d differ from rustc (%.1fs)\n", $i === $count ? $count : $i + 1, $failures,
        (hrtime(true) - $start) / 1e9);
+// Programs both compilers reject test nothing; many means a generator bug.
+if ($rejected > 0) printf("  (%d rejected by both, so not a test)\n", $rejected);
 if (!$failures) exec('rm -rf ' . escapeshellarg($work));
 exit($failures ? 1 : 0);
 
@@ -130,6 +134,20 @@ fn second(v: &(i32, i32)) -> i32 {
     v.1
 }
 
+struct Acc {
+    total: i32,
+}
+
+impl Acc {
+    fn add(&mut self, d: i32) {
+        self.total = (self.total + d) % 10007;
+    }
+
+    fn get(&self) -> i32 {
+        self.total
+    }
+}
+
 struct Holder<'a> {
     value: &'a i32,
 }
@@ -175,7 +193,7 @@ RS;
         $mutable = array_values(array_filter($this->vars, fn($v) => $v[0] === 'v'));
         $target = $mutable ? $mutable[mt_rand(0, count($mutable) - 1)] : null;
         $n = count($this->vars);
-        switch ($target === null ? 0 : mt_rand(0, 16)) {
+        switch ($target === null ? 0 : mt_rand(0, 19)) {
             case 7:
                 // a closure capturing a variable
                 return "    let c$n = |z: i32| (z * " . mt_rand(-9, 9) . " + $target) % 10007;\n"
@@ -215,6 +233,18 @@ RS;
                 // a tuple passed by reference
                 return "    let t$n = (" . $this->expr(1, $fn_index) . ", " . $this->expr(1, $fn_index) . ");\n"
                      . "    $target = (second(&t$n) + $target) % 10007;\n";
+            case 17:
+                // a &mut self method on a struct
+                return "    let mut a$n = Acc { total: $target };\n    a$n.add(" . $this->expr(1, $fn_index) . ");\n"
+                     . "    $target = a$n.get();\n";
+            case 18:
+                // a while loop with its own counter
+                return "    let mut w$n = 0;\n    while w$n < " . mt_rand(1, 4) . " {\n"
+                     . "        $target = ($target + w$n * " . $this->expr(1, $fn_index) . ") % 10007;\n        w$n += 1;\n    }\n";
+            case 19:
+                // match on an Option
+                return "    $target = match pick(" . $this->expr(1, $fn_index) . ") {\n        Some(q) => (q - $target) % 10007,\n"
+                     . "        None => $target,\n    };\n";
         }
         switch ($target === null ? 0 : mt_rand(0, 7)) {
             case 3:
