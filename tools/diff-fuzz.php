@@ -11,13 +11,7 @@
 // overflow, this compiler wraps), and every divisor is forced into 1..=7.
 // rustc results are cached by program text in ~/.cache/rustc-php-oracle.
 
-require_once __DIR__ . '/../src/ModuleResolver.php';
-require_once __DIR__ . '/../src/ForLoopDesugar.php';
-require_once __DIR__ . '/../src/ClosureDesugar.php';
-require_once __DIR__ . '/../src/Monomorphizer.php';
-require_once __DIR__ . '/../src/OwnershipChecker.php';
-require_once __DIR__ . '/../src/CodeGen/CodeGen.php';
-require_once __DIR__ . '/../src/Elf.php';
+require_once __DIR__ . '/differ.php';
 
 $count = (int)($argv[1] ?? 40);
 $seed  = (int)($argv[2] ?? 1);
@@ -45,6 +39,7 @@ for ($i = 0; $i < $count; $i++) {
         file_put_contents($file, $program);
         echo "DIFFER  program #$i (seed $seed), saved as $file\n";
         echo "  rustc: " . json_encode($theirs) . "\n  ours:  " . json_encode($ours) . "\n";
+        echo "  shrink it: php tools/shrink.php $file\n";
         if ($failures >= 3) break;
     }
 }
@@ -54,43 +49,6 @@ printf("%d random programs, %d differ from rustc (%.1fs)\n", $i === $count ? $co
 if ($rejected > 0) printf("  (%d rejected by both, so not a test)\n", $rejected);
 if (!$failures) exec('rm -rf ' . escapeshellarg($work));
 exit($failures ? 1 : 0);
-
-// [stdout lines, exit code] from rustc, cached.
-function rustcRun(string $program, string $rustc, string $cache, string $work): array {
-    $key = "$cache/fuzz-" . sha1($program) . '.json';
-    if (file_exists($key)) return json_decode(file_get_contents($key), true);
-    file_put_contents("$work/r.rs", $program);
-    exec(escapeshellarg($rustc) . ' --edition 2021 -o ' . escapeshellarg("$work/r") . ' '
-         . escapeshellarg("$work/r.rs") . ' 2>&1', $out, $code);
-    if ($code !== 0) {
-        $result = ['rustc could not compile it: ' . implode(' ', array_slice($out, 0, 3)), -1];
-    } else {
-        $lines = [];
-        exec('timeout 10 ' . escapeshellarg("$work/r"), $lines, $exit);
-        $result = [$lines, $exit];
-    }
-    file_put_contents($key, json_encode($result));
-    return $result;
-}
-
-function oursRun(string $program, string $work): array {
-    file_put_contents("$work/o.rs", $program);
-    try {
-        $ast = (new ModuleResolver())->resolve("$work/o.rs");
-        $ast = (new ForLoopDesugar())->desugar($ast);
-        $ast = (new ClosureDesugar())->desugar($ast);
-        $ast = (new Monomorphizer())->monomorphize($ast);
-        (new OwnershipChecker())->check($ast);
-        $code = (new CodeGen())->generate($ast, Elf::LOAD_ADDR + Elf::CODE_OFFSET);
-        (new Elf($code))->write("$work/o");
-    } catch (Throwable $e) {
-        return ['we could not compile it: ' . $e->getMessage(), -1];
-    }
-    chmod("$work/o", 0755);
-    $lines = [];
-    exec('timeout 10 ' . escapeshellarg("$work/o"), $lines, $exit);
-    return [$lines, $exit];
-}
 
 // Random programs over i32 that both compilers must agree on.
 class ProgramGen {
