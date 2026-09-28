@@ -79,7 +79,8 @@ wsl ./main; echo $?
 **Ownership and borrowing**
 - Move semantics for non-`Copy` types
 - Borrow and mutable borrow checking
-- `Copy` inference for `i32`, `bool`, `&T`, and all-copy structs/enums
+- `Copy` for primitives, `&T`, raw pointers, tuples of `Copy` types, and structs/enums that `#[derive(Clone, Copy)]`
+- Moves through function and method arguments, struct fields, enum payloads, tuples and return values; moving out of a borrow is rejected
 - Compound assignment (`+=`, `-=`, `*=`, `/=`) for variables, derefs, and fields
 
 **Modules and syntax**
