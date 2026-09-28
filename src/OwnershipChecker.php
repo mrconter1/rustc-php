@@ -424,7 +424,8 @@ class OwnershipChecker {
             $expr_type = $this->exprType($stmt->value);
             // `let r = x;` with `x: &T` binds a reference (exprType derefs).
             $ref_type = $this->refAwareType($stmt->value);
-            if (str_starts_with($ref_type, '&') && ($stmt->type_name === null || str_starts_with($stmt->type_name, '&'))) {
+            if (str_starts_with($ref_type, '&') && ($stmt->type_name === null || str_starts_with($stmt->type_name, '&')
+                                                    || !$this->isRawPointerType($stmt->type_name))) {
                 $expr_type = $ref_type;
             }
             $type = $stmt->type_name ?? $expr_type;
@@ -647,6 +648,10 @@ class OwnershipChecker {
                     // exprType sees through a reference variable (auto-deref);
                     // returning a reference must see the reference itself.
                     if (str_starts_with($expected, '&') && $expr_type !== $expected) {
+                        $expr_type = $this->refAwareType($stmt->value);
+                    } elseif (!str_starts_with($expected, '&') && !$this->isRawPointerType($expected)
+                              && str_starts_with($this->refAwareType($stmt->value), '&')) {
+                        // `fn f(x: &i32) -> i32 { x }` needs `*x`.
                         $expr_type = $this->refAwareType($stmt->value);
                     }
                     if ($expr_type !== $expected && !$this->integerTypesCompatible($expected, $expr_type)) {
