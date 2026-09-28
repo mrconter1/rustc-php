@@ -73,6 +73,31 @@ final class Pipeline {
         return [$r, new Lower($r, $tokens, $preludeTokens)];
     }
 
+    // Replaces each `impl Trait` inside a parameter type by a new generic
+    // parameter of the function with those bounds (`?Sized` included).
+    private static function liftImplTrait(array $t, array &$generics, int &$n): array {
+        if (($t['k'] ?? null) === 'ImplTrait') {
+            $name = 'impl#' . $n++;
+            $generics[] = ['k' => 'TypeParam', 'attrs' => [], 'name' => $name, 'bounds' => $t['bounds'], 'default' => null];
+            return ['k' => 'PathType', 'path' => ['k' => 'Path', 'global' => false, 'segs' => [['name' => $name]]], 'l' => $t['l'] ?? null];
+        }
+        foreach (['type', 'elem', 'elems', 'params', 'ret', 'path'] as $k) {
+            if (!isset($t[$k]) || !is_array($t[$k])) continue;
+            if ($k === 'elems' || $k === 'params') {
+                foreach ($t[$k] as $j => $c) if (is_array($c)) $t[$k][$j] = self::liftImplTrait($c, $generics, $n);
+            } elseif ($k === 'path') {
+                foreach ($t['path']['segs'] ?? [] as $si => $seg) {
+                    foreach ($seg['args'] ?? [] as $ai => $a) {
+                        if ($a['k'] === 'TypeArg') $t['path']['segs'][$si]['args'][$ai]['type'] = self::liftImplTrait($a['type'], $generics, $n);
+                    }
+                }
+            } else {
+                $t[$k] = self::liftImplTrait($t[$k], $generics, $n);
+            }
+        }
+        return $t;
+    }
+
     private static function hasInnerAttr(array $file, array $tokens, string $name): bool {
         foreach ($file['attrs'] as $a) {
             if (($tokens[$a['from'] + 1]->value ?? null) === $name) return true;
@@ -85,11 +110,11 @@ final class Pipeline {
     private static function annotate(array &$node, array $tokens): void {
         // `fn f(x: impl Tr)` is `fn f<I: Tr>(x: I)` with an unnameable I
         if (($node['k'] ?? null) === 'Fn') {
+            // anywhere inside a parameter's type (`err: &(impl Error + ?Sized)`)
+            $n = 0;
             foreach ($node['params'] as $i => $p) {
-                if ($p['k'] !== 'Param' || ($p['type']['k'] ?? null) !== 'ImplTrait') continue;
-                $name = 'impl#' . $i;
-                $node['generics'][] = ['k' => 'TypeParam', 'attrs' => [], 'name' => $name, 'bounds' => $p['type']['bounds'], 'default' => null];
-                $node['params'][$i]['type'] = ['k' => 'PathType', 'path' => ['k' => 'Path', 'global' => false, 'segs' => [['name' => $name]]], 'l' => $p['type']['l'] ?? null];
+                if ($p['k'] !== 'Param' || $p['type'] === null) continue;
+                $node['params'][$i]['type'] = self::liftImplTrait($p['type'], $node['generics'], $n);
             }
         }
         // attribute names on items (#[rustc_intrinsic], #[lang = ..])

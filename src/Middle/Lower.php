@@ -481,7 +481,7 @@ final class Lower {
 
     // An array length: a literal or a const.
     private function constUsize(array $e, array $env): int {
-        $v = $this->constEval($e, $env['scope'] ?? $this->scopeDef ?? $this->r->root);
+        $v = $this->constEval($e, $env['scope'] ?? $this->scopeDef ?? $this->r->root, $env);
         if (!is_int($v)) throw $this->err('This array length is not supported yet', $e);
         return $v;
     }
@@ -493,35 +493,101 @@ final class Lower {
     }
 
     // Evaluates simple constant expressions (literals, arithmetic, other consts).
-    private function constEval(array $e, Def $scope): mixed {
+    // Evaluates constant expressions of array lengths and discriminants:
+    // literals, arithmetic, casts, consts (also `Self::X` / `Type::X`
+    // associated consts), and size_of / align_of of types whose layout does
+    // not depend on this crate's structs.
+    private function constEval(array $e, Def $scope, ?array $env = null): mixed {
+        $env ??= $this->env ?? null;
+        $ev = fn(array $x) => $this->constEval($x, $scope, $env);
         switch ($e['k']) {
             case 'Lit':
-                if ($e['type'] === 'INT_LIT') return (int)$e['value'];
+                if ($e['type'] === 'INT_LIT') return is_string($e['value']) ? self::bigInt($e['value']) : (int)$e['value'];
                 if ($e['type'] === 'TRUE') return true;
                 if ($e['type'] === 'FALSE') return false;
                 break;
-            case 'Paren': return $this->constEval($e['expr'], $scope);
+            case 'Paren': return $ev($e['expr']);
             case 'Block':
-                if (count($e['stmts']) === 1 && $e['stmts'][0]['k'] === 'ExprStmt') return $this->constEval($e['stmts'][0]['expr'], $scope);
+                if (count($e['stmts']) === 1 && $e['stmts'][0]['k'] === 'ExprStmt') return $ev($e['stmts'][0]['expr']);
                 break;
             case 'Unary':
-                if ($e['op'] === '-') return -$this->constEval($e['expr'], $scope);
+                if ($e['op'] === '-') return -$ev($e['expr']);
+                if ($e['op'] === '!') { $v = $ev($e['expr']); return is_bool($v) ? !$v : ~$v; }
                 break;
             case 'Binary':
-                $a = $this->constEval($e['lhs'], $scope);
-                $b = $this->constEval($e['rhs'], $scope);
+                $a = $ev($e['lhs']);
+                $b = $ev($e['rhs']);
                 return match ($e['op']) {
                     '+' => $a + $b, '-' => $a - $b, '*' => $a * $b,
                     '/' => intdiv($a, $b), '%' => $a % $b, '<<' => $a << $b, '>>' => $a >> $b,
                     '&' => $a & $b, '|' => $a | $b, '^' => $a ^ $b,
+                    '==' => $a == $b, '!=' => $a != $b, '<' => $a < $b, '<=' => $a <= $b, '>' => $a > $b, '>=' => $a >= $b,
+                    '&&' => $a && $b, '||' => $a || $b,
                 };
-            case 'Cast': return $this->constEval($e['expr'], $scope);
+            case 'Cast': return $ev($e['expr']);
             case 'PathExpr':
-                $res = $this->r->resolvePath(array_map(fn($s) => $s['name'], $e['path']['segs']), 'values', $scope);
-                if ($res !== null && !$res[1] && $res[0]->kind === 'const') return $this->constEval($res[0]->syn['value'], $res[0]->scope());
+                $segs = $e['path']['segs'] ?? [];
+                $names = array_map(fn($s) => $s['name'], $segs);
+                $res = $this->r->resolvePath($names, 'values', $scope);
+                if ($res !== null && !$res[1] && $res[0]->kind === 'const') return $this->constEval($res[0]->syn['value'], $res[0]->scope(), $this->envFor($res[0]));
+                // `Self::X`, `Type::X`: an associated const of an inherent impl
+                if (count($names) === 2 && $env !== null) {
+                    try {
+                        $ty = $names[0] === 'Self' ? $env['self'] : $this->pathTy(['k' => 'Path', 'global' => false, 'segs' => [$segs[0]]], $env, $e);
+                    } catch (RustError) {
+                        $ty = null;
+                    }
+                    if ($ty !== null) {
+                        foreach ($this->inherent[$this->headKey($ty)] ?? [] as $im) {
+                            $c = $im->assoc[$names[1]] ?? null;
+                            if ($c !== null && $c->kind === 'const' && $c->syn['value'] !== null) {
+                                return $this->constEval($c->syn['value'], $c->scope(), $this->envFor($c));
+                            }
+                        }
+                    }
+                }
+                break;
+            case 'Call':
+                // mem::size_of::<T>() / align_of::<T>()
+                $callee = $e['callee'];
+                if ($callee['k'] === 'PathExpr' && !$e['args'] && $env !== null) {
+                    $last = end($callee['path']['segs']);
+                    if (in_array($last['name'], ['size_of', 'align_of'], true) && isset($last['args'][0]) && $last['args'][0]['k'] === 'TypeArg') {
+                        $ty = $this->lowerTy($last['args'][0]['type'], $env);
+                        $sa = $this->primSizeAlign($ty);
+                        if ($sa !== null) return $last['name'] === 'size_of' ? $sa[0] : $sa[1];
+                    }
+                }
                 break;
         }
         throw $this->err('This constant expression is not supported yet', $e);
+    }
+
+    // [size, align] of types with a fixed layout: primitives, pointers,
+    // arrays and tuples of them.
+    private function primSizeAlign(Ty $t): ?array {
+        if ($t instanceof TyInt || $t instanceof TyFloat) { $n = intdiv($t->bits, 8); return [$n, min($n, 16)]; }
+        if ($t instanceof TyBool) return [1, 1];
+        if ($t instanceof TyChar) return [4, 4];
+        if ($t instanceof TyRef || $t instanceof TyPtr) {
+            $in = $t->inner;
+            return ($in instanceof TySlice || $in instanceof TyStr || $in instanceof TyDyn) ? [16, 8] : [8, 8];
+        }
+        if ($t instanceof TyArray && $t->len instanceof TyConst) {
+            $el = $this->primSizeAlign($t->elem);
+            return $el === null ? null : [$el[0] * $t->len->value, $el[1]];
+        }
+        if ($t instanceof TyTuple) {
+            $off = 0; $align = 1;
+            foreach ($t->elems as $el) {
+                $sa = $this->primSizeAlign($el);
+                if ($sa === null) return null;
+                $off = intdiv($off + $sa[1] - 1, $sa[1]) * $sa[1] + $sa[0];
+                $align = max($align, $sa[1]);
+            }
+            return [intdiv($off + $align - 1, $align) * $align, $align];
+        }
+        return null;
     }
 
     // Where inherent impls of a type are filed.
