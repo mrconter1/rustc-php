@@ -1620,8 +1620,12 @@ final class Lower {
     private function placeOrTemp(array $e, ?Ty $expect): Place {
         if ($this->isPlaceExpr($e)) return $this->place($e);
         $this->wantMut = false; // not a place: IndexMut does not reach inside
-        $op = $this->expr($e, $expect);
-        $t = $this->temp($expect ?? $this->opTy($op));
+        // an unsized expectation ([T], str, dyn Trait) cannot type a
+        // temporary: the value keeps its own type and the reference to it
+        // is coerced (&[_; 0] to &[T], &X to &dyn Trait)
+        $unsized = $expect !== null && (($x = $this->inf->shallow($expect)) instanceof TySlice || $x instanceof TyStr || $x instanceof TyDyn);
+        $op = $this->expr($e, $unsized ? null : $expect);
+        $t = $this->temp($unsized ? $this->opTy($op) : ($expect ?? $this->opTy($op)));
         $this->coerceInto($t, $op, $this->body->placeTy($t), $e);
         return $t;
     }
