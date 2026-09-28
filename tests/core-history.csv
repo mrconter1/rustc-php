@@ -1,0 +1,2 @@
+date,commit,version,files,lex,parse,lex_lines_per_s,parse_lines_per_s,peak_mb
+2026-09-28,9e84be7,1.74.0,219,55,3,137948,1347446,1.1

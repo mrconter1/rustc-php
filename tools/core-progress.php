@@ -28,6 +28,14 @@ require_once "$root/src/Token.php";
 require_once "$root/src/Lexer.php";
 require_once "$root/src/Ast.php";
 require_once "$root/src/Parser.php";
+require_once "$root/src/ModuleResolver.php";
+require_once "$root/src/ForLoopDesugar.php";
+require_once "$root/src/ClosureDesugar.php";
+require_once "$root/src/Monomorphizer.php";
+require_once "$root/src/OwnershipChecker.php";
+require_once "$root/src/X86.php";
+require_once "$root/src/CodeGen/CodeGen.php";
+require_once "$root/src/Elf.php";
 
 set_error_handler(function (int $level, string $message, string $file, int $line): bool {
     if (!(error_reporting() & $level)) return false;
@@ -77,7 +85,64 @@ foreach (STAGES as $stage) {
     $n = count($passing[$stage]);
     printf("%-8s %6d %7.1f%%\n", $stage, $n, 100 * $n / $total);
 }
-printf("\nTime: %.1fs\n", $elapsed);
+printf("\nWall time: %.1fs (parallel)\n", $elapsed);
+
+// Cost per stage, measured only on files that passed it and extrapolated to
+// every line of core. Serial CPU time, not wall time, so it does not depend
+// on the core count. The early numbers come from the easier files, so treat
+// the estimate as a lower bound until most of core passes.
+$core_lines = array_sum(array_column($results, 'lines'));
+$throughput = [];
+echo "\nCost (serial, on files that pass the stage):\n";
+printf("  %-8s %8s %9s %11s %14s\n", 'stage', 'lines', 'time', 'lines/s', 'all of core');
+foreach (STAGES as $stage) {
+    $lines = 0;
+    $ms    = 0.0;
+    foreach ($results as $r) {
+        if (!isset($r['ms'][$stage])) continue;
+        $lines += $r['lines'];
+        $ms    += $r['ms'][$stage];
+    }
+    if ($lines === 0 || $ms <= 0) {
+        printf("  %-8s %8s\n", $stage, '-');
+        continue;
+    }
+    $throughput[$stage] = $lines / ($ms / 1000);
+    printf("  %-8s %8d %8.2fs %11s %13.1fs\n", $stage, $lines, $ms / 1000,
+           number_format($throughput[$stage]), $core_lines / $throughput[$stage]);
+}
+// Until most of core parses, the core sample is too small to trust, so also
+// measure on the test suite's valid programs, which all get through.
+// "compile" is the whole current pipeline, from source to machine code; it
+// shows when later stages (type checking, monomorphization) start to cost.
+[$ref_lines, $ref_ms] = [0, ['lex' => 0.0, 'parse' => 0.0, 'compile' => 0.0]];
+foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tests/cases", FilesystemIterator::SKIP_DOTS)) as $f) {
+    $path = $f->getPathname();
+    if ($f->getExtension() !== 'rs' || str_contains($path, 'invalid') || str_contains($path, 'modules')) continue;
+    $src = file_get_contents($path);
+    try {
+        $t = hrtime(true); $tokens = (new Lexer($src))->tokenize(); $lex = hrtime(true) - $t;
+        $t = hrtime(true); (new Parser($tokens))->parse();        $parse = hrtime(true) - $t;
+        $t = hrtime(true); compileAll($path);                     $compile = hrtime(true) - $t;
+    } catch (Throwable) {
+        continue;
+    }
+    $ref_lines += substr_count($src, "\n") + 1;
+    $ref_ms['lex']     += $lex / 1e6;
+    $ref_ms['parse']   += $parse / 1e6;
+    $ref_ms['compile'] += $compile / 1e6;
+}
+foreach (['lex', 'parse', 'compile'] as $stage) {
+    if ($ref_ms[$stage] <= 0) continue;
+    $rate = $ref_lines / ($ref_ms[$stage] / 1000);
+    printf("  %-8s %8d %8.2fs %11s %13.1fs   (test suite programs)\n", $stage, $ref_lines,
+           $ref_ms[$stage] / 1000, number_format($rate), $core_lines / $rate);
+}
+
+$peak = $results ? max(array_column($results, 'peak_mb')) : 0;
+$peak_file = array_search($peak, array_column($results, 'peak_mb', 'file'), true);
+printf("  core is %s lines; peak memory for one file %.1f MB (%s)\n",
+       number_format($core_lines), $peak, $peak_file);
 
 // The most common failure reasons are the work list: fixing the top one
 // unblocks the most files.
@@ -126,6 +191,19 @@ if ($update || $baseline === null) {
     foreach (STAGES as $stage) $data['passing'][$stage] = $passing[$stage];
     file_put_contents($baseline_path, json_encode($data, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
     echo "\nBaseline written to tests/core-baseline.json\n";
+
+    // One row per baseline update, so progress and speed can be followed over time.
+    $history = "$root/tests/core-history.csv";
+    if (!file_exists($history)) {
+        file_put_contents($history, "date,commit,version,files," . implode(',', STAGES) . ","
+            . implode(',', array_map(fn($s) => "{$s}_lines_per_s", STAGES)) . ",peak_mb\n");
+    }
+    $commit = trim((string)@shell_exec('git -C ' . escapeshellarg($root) . ' rev-parse --short HEAD'));
+    $row = [date('Y-m-d'), $commit, VERSION, $total];
+    foreach (STAGES as $s) $row[] = count($passing[$s]);
+    foreach (STAGES as $s) $row[] = isset($throughput[$s]) ? (int)$throughput[$s] : '';
+    $row[] = round($peak, 1);
+    file_put_contents($history, implode(',', $row) . "\n", FILE_APPEND);
 } elseif ($improved > 0) {
     echo "\n$improved new stage passes since the baseline. Record them with --update.\n";
 }
@@ -139,22 +217,41 @@ exit(0);
 
 // ---- helpers --------------------------------------------------------------
 
+// Also records how long each passed stage took and the peak memory, so the
+// report can say whether PHP is fast enough for all of core.
 function checkFile(string $core_src, string $rel): array {
-    $result = ['file' => $rel, 'passed' => [], 'failed_stage' => null, 'error' => null];
     $source = file_get_contents("$core_src/$rel");
+    $result = ['file' => $rel, 'passed' => [], 'failed_stage' => null, 'error' => null,
+               'lines' => substr_count($source, "\n") + 1, 'ms' => [], 'peak_mb' => 0];
+    memory_reset_peak_usage();
+    $base = memory_get_usage();
     try {
         $stage  = 'lex';
+        $t      = hrtime(true);
         $tokens = (new Lexer($source))->tokenize();
+        $result['ms']['lex'] = (hrtime(true) - $t) / 1e6;
         $result['passed'][] = 'lex';
 
         $stage = 'parse';
+        $t     = hrtime(true);
         (new Parser($tokens))->parse();
+        $result['ms']['parse'] = (hrtime(true) - $t) / 1e6;
         $result['passed'][] = 'parse';
     } catch (Throwable $e) {
         $result['failed_stage'] = $stage;
         $result['error'] = firstLine($e->getMessage());
     }
+    $result['peak_mb'] = (memory_get_peak_usage() - $base) / 1048576;
     return $result;
+}
+
+function compileAll(string $path): void {
+    $ast = (new ModuleResolver())->resolve($path);
+    $ast = (new ForLoopDesugar())->desugar($ast);
+    $ast = (new ClosureDesugar())->desugar($ast);
+    $ast = (new Monomorphizer())->monomorphize($ast);
+    (new OwnershipChecker())->check($ast);
+    (new CodeGen())->generate($ast, Elf::LOAD_ADDR + Elf::CODE_OFFSET);
 }
 
 function runAll(array $files): array {
