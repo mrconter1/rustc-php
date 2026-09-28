@@ -81,6 +81,10 @@ abstract class Ty {
         return self::intern(new TyArray($elem, is_int($len) ? self::const($len) : $len));
     }
 
+    public static function proj(Def $trait, Ty $self, array $args, string $name): TyProj {
+        return self::intern(new TyProj($trait, $self, array_values($args), $name));
+    }
+
     public static function const(int $value): TyConst {
         return self::intern(new TyConst($value));
     }
@@ -217,6 +221,25 @@ final class TyArray extends Ty {
     public function n(): int {
         if (!$this->len instanceof TyConst) throw new RuntimeException("Internal compiler error: array length `{$this->len->display()}` is not known");
         return $this->len->value;
+    }
+}
+
+// An associated type projection `<Self as Trait<Args>>::Name`, until the
+// self type is known well enough to pick the impl (Lower::normalize).
+final class TyProj extends Ty {
+    public function __construct(public readonly Def $trait, public readonly Ty $self, public readonly array $args, public readonly string $name) {
+        $this->key = '<' . $self->key . ' as ' . $trait->name . '#' . $trait->id
+            . ($args ? '<' . implode(',', array_map(fn($a) => $a->key, $args)) . '>' : '') . '>::' . $name;
+    }
+
+    public function display(): string {
+        return '<' . $this->self->display() . ' as ' . $this->trait->name . '>::' . $this->name;
+    }
+
+    public function children(): array { return [$this->self, ...$this->args]; }
+
+    public function map(callable $f): Ty {
+        return Ty::proj($this->trait, $f($this->self), array_map($f, $this->args), $this->name);
     }
 }
 

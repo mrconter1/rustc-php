@@ -20,6 +20,7 @@ final class Lower {
     private array $implTrait = [];  // trait impl def id => [trait Def, [Ty args]]
     private array $traitImpls = []; // trait def id => [impl Def]
     private array $traitsByMethod = []; // method name => [trait Def]
+    private array $traitsByAssocType = []; // associated type name => [trait Def]
 
     // per body
     private Body $body;
@@ -40,7 +41,10 @@ final class Lower {
     public function __construct(private Resolver $r, private array $tokens, private array $preludeTokens) {
         foreach ($r->all as $d) {
             if ($d->kind !== 'trait') continue;
-            foreach ($d->assoc as $name => $a) if ($a->kind === 'fn') $this->traitsByMethod[$name][] = $d;
+            foreach ($d->assoc as $name => $a) {
+                if ($a->kind === 'fn') $this->traitsByMethod[$name][] = $d;
+                if ($a->kind === 'type') $this->traitsByAssocType[$name][] = $d;
+            }
         }
         foreach ($r->impls as $im) {
             try {
@@ -62,6 +66,9 @@ final class Lower {
         foreach ($this->implTrait as $implId => [$trait]) {
             $im = $r->all[$implId];
             foreach ($trait->assoc as $name => $item) {
+                if ($item->kind === 'type' && $item->syn['type'] === null && !isset($im->assoc[$name])) {
+                    $this->itemErrors["impl {$trait->name} for {$this->implSelf[$implId]}"] = "not all trait items implemented, missing: `$name`";
+                }
                 if ($item->kind === 'fn' && $item->syn['body'] === null && !isset($im->assoc[$name])) {
                     $this->itemErrors["impl {$trait->name} for {$this->implSelf[$implId]}"] = "not all trait items implemented, missing: `$name`";
                 }
@@ -83,8 +90,20 @@ final class Lower {
         $res = $this->r->resolvePath($names, 'types', $env['scope'] ?? $this->scopeDef ?? $this->r->root);
         if ($res === null || $res[1] || $res[0]->kind !== 'trait') return null;
         $args = [];
-        foreach (end($path['segs'])['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $args[] = $this->lowerTy($a['type'], $env);
-        return [$res[0], $args];
+        $eqs = [];
+        foreach (end($path['segs'])['args'] ?? [] as $a) {
+            if ($a['k'] === 'TypeArg') $args[] = $this->lowerTy($a['type'], $env);
+            if ($a['k'] === 'AssocEq') $eqs[$a['name']] = $this->lowerTy($a['type'], $env);
+        }
+        // trait parameters left out take their defaults (`Add<Rhs = Self>`)
+        foreach ($res[0]->syn['generics'] ?? [] as $i => $g) {
+            if ($g['k'] === 'TypeParam' && !isset($args[$i]) && $g['default'] !== null) {
+                $tenv = $this->envFor($res[0]);
+                $d = $this->lowerTy($g['default'], $tenv);
+                $args[$i] = Ty::subst($d, [$res[0]->id . ':-1' => $env['self'] ?? $this->selfParam($res[0])]);
+            }
+        }
+        return [$res[0], $args, $eqs];
     }
 
     // `Self` inside a trait: a generic parameter of the trait.
@@ -116,6 +135,7 @@ final class Lower {
                         break;
                     case 'fn':
                         $this->sig($d);
+                        if ($d->parent?->kind === 'impl' && isset($this->implTrait[$d->parent->id])) $this->checkImplFn($d);
                         break;
                     case 'type':
                         if ($d->syn['type'] !== null) $this->lowerTy($d->syn['type'], $this->envFor($d));
@@ -129,6 +149,39 @@ final class Lower {
                 $this->itemsChecked++;
             } catch (RustError $e) {
                 $errors[($d->path() ?: $d->name) . ' (item)'] = $e->getMessage();
+            }
+        }
+    }
+
+    // An impl's method must have the trait method's signature (E0050 /
+    // E0053): the trait's, with Self, the trait's parameters and the method's
+    // own generic parameters replaced by the impl's.
+    private function checkImplFn(Def $f): void {
+        $im = $f->parent;
+        [$trait, $targs] = $this->implTrait[$im->id];
+        $tf = $trait->assoc[$f->name] ?? null;
+        if ($tf === null || $tf->kind !== 'fn') return; // reported with the impl
+        $is = $this->sig($f);
+        $ts = $this->sig($tf);
+        if (count($is['params']) !== count($ts['params'])) {
+            throw $this->err("method `{$f->name}` has " . count($is['params']) . " parameters but the declaration in trait `{$trait->name}` has " . count($ts['params']), $f->syn);
+        }
+        if (($is['self'] === null) !== ($ts['self'] === null)) {
+            throw $this->err("method `{$f->name}` has a `self` declaration in " . ($is['self'] ? 'the impl, but not in the trait' : 'the trait, but not in the impl'), $f->syn);
+        }
+        $map = [$trait->id . ':-1' => $this->implSelf[$im->id]];
+        foreach ($this->ownParams($trait) as $i => $p) if (isset($targs[$i])) $map[$p->owner . ':' . $p->index] = $targs[$i];
+        $own = $this->ownParams($f);
+        foreach ($this->ownParams($tf) as $i => $p) if (isset($own[$i])) $map[$p->owner . ':' . $p->index] = $own[$i];
+        $inf = new Infer();
+        $inf->normalizer = fn(TyProj $p, Infer $i) => $this->normalize($p, $i);
+        $pairs = array_map(null, $ts['params'], $is['params']);
+        $pairs[] = [$ts['ret'], $is['ret']];
+        foreach ($pairs as $k => [$want, $got]) {
+            $want = $this->normalizeDeep(Ty::subst($want, $map), $inf);
+            if (!$inf->unify($want, $got)) {
+                $what = $k === count($pairs) - 1 ? 'return type' : 'parameter ' . ($k + 1);
+                throw $this->err("method `{$f->name}` has an incompatible type for trait: $what is `$got`, the trait says `$want`", $f->syn);
             }
         }
     }
@@ -255,13 +308,38 @@ final class Lower {
                 return Ty::fnPtr(array_map(fn($p) => $this->lowerTy($p, $env), $t['params']), $ret);
             case 'PathType':
                 return $this->pathTy($t['path'], $env, $t);
+            case 'MacroType':
+                if (end($t['mac']['path']) === 'pattern_type') {
+                    // `pattern_type!(T is pat)`: T restricted to pat; the restriction is not modelled
+                    $toks = array_slice($this->tokens, $t['mac']['args']['from'] + 1, $t['mac']['args']['to'] - $t['mac']['args']['from'] - 1);
+                    $cut = [];
+                    foreach ($toks as $tk) { if ($tk->type === 'IDENT' && $tk->value === 'is') break; $cut[] = $tk; }
+                    $p = new SynParser([...$cut, new Token('EOF', null, 0, 0)]);
+                    return $this->lowerTy($p->fragment('ty'), $env);
+                }
+                break;
         }
         throw $this->err("The type {$t['k']} is not supported by the new pipeline yet", $t);
     }
 
     private function pathTy(array $path, array $env, array $node): Ty {
-        if ($path['k'] === 'QPath') throw $this->err('Qualified paths are not supported yet', $node);
+        if ($path['k'] === 'QPath') {
+            // <T as Trait>::Name, <T>::Name
+            $self = $this->lowerTy($path['self'], $env);
+            if (count($path['segs']) !== 1) throw $this->err('This qualified path is not supported yet', $node);
+            $name = $path['segs'][0]['name'];
+            if ($path['trait'] !== null) {
+                $tr = $this->traitRef($path['trait'], $env, $node) ?? throw $this->err('cannot find trait in this scope', $node);
+                return $this->normalize(Ty::proj($tr[0], $self, $tr[1], $name), $env['infer'] ?? new Infer());
+            }
+            return $this->assocType($self, $name, $env, $node);
+        }
         $segs = $path['segs'];
+        if (count($segs) === 2 && !$path['global'] && !isset($segs[0]['args'])) {
+            $first = $segs[0]['name'];
+            if ($first === 'Self' && $env['self'] !== null) return $this->assocType($env['self'], $segs[1]['name'], $env, $node);
+            if (isset($env['params'][$first])) return $this->assocType($env['params'][$first], $segs[1]['name'], $env, $node);
+        }
         if (count($segs) === 1 && !$path['global']) {
             $name = $segs[0]['name'];
             if ($name === 'Self' && $env['self'] !== null) return $env['self'];
@@ -270,6 +348,11 @@ final class Lower {
         }
         $scope = $env['scope'] ?? $this->scopeDef ?? $this->r->root;
         $res = $this->r->resolvePath(array_map(fn($s) => $s['name'], $segs), 'types', $scope);
+        if ($res !== null && count($res[1]) === 1 && in_array($res[0]->kind, ['struct', 'enum', 'union', 'type'], true)) {
+            // `Type::Name`: an associated type of a trait the type implements
+            $base = $this->pathTy(['k' => 'Path', 'global' => $path['global'], 'segs' => array_slice($segs, 0, -1)], $env, $node);
+            return $this->assocType($base, end($segs)['name'], $env, $node);
+        }
         if ($res === null || $res[1]) {
             if (count($segs) === 1 && !isset($segs[0]['args'])) {
                 $n = $segs[0]['name'];
@@ -285,6 +368,7 @@ final class Lower {
         $args = [];
         foreach (end($segs)['args'] ?? [] as $a) {
             if ($a['k'] === 'TypeArg') $args[] = $this->lowerTy($a['type'], $env);
+            elseif ($a['k'] === 'ConstArg') $args[] = $this->arrayLen($a['value'], $env);
             elseif ($a['k'] !== 'LifetimeArg') throw $this->err('This generic argument is not supported yet', $node);
         }
         switch ($d->kind) {
@@ -377,6 +461,7 @@ final class Lower {
         $sig = $this->sig($f);
         $this->fn = $f;
         $this->inf = new Infer();
+        $this->inf->normalizer = fn(TyProj $p, Infer $inf) => $this->normalize($p, $inf);
         $this->env = $sig['env'];
         $this->env['infer'] = $this->inf;
         $this->env['scope'] = null; // in a body: the current block's scope (scopeDef)
@@ -427,7 +512,7 @@ final class Lower {
     }
 
     private function finishBody(): void {
-        $deep = fn(Ty $t) => $this->inf->deep($t, true);
+        $deep = fn(Ty $t) => $this->normalizeDeep($this->inf->deep($t, true), $this->inf);
         foreach ($this->body->locals as $l) {
             $l->ty = $deep($l->ty);
             if ($l->ty->hasInfer()) throw new RustError("type annotations needed" . ($l->name ? " for `{$l->name}`" : '') . " in `{$this->fn->name}`");
@@ -2038,6 +2123,82 @@ final class Lower {
         return null;
     }
 
+    // ---- associated types ------------------------------------------------------------------------------
+
+    // `Base::Name` for an associated type: a projection through a trait the
+    // base is bounded by (a parameter) or implements (a concrete type).
+    private function assocType(Ty $base, string $name, array $env, array $node): Ty {
+        $inf = $env['infer'] ?? new Infer();
+        $b = $inf->shallow($base);
+        if ($b instanceof TyParam) {
+            foreach ($this->boundsOf($b) as $bound) {
+                if (($bound[0]->assoc[$name] ?? null)?->kind === 'type') {
+                    return $this->normalize(Ty::proj($bound[0], $b, $bound[1], $name), $inf);
+                }
+            }
+            throw $this->err("associated type `$name` not found for `$b`", $node);
+        }
+        foreach ($this->traitsByAssocType[$name] ?? [] as $tr) {
+            $targs = array_map(fn() => $inf->fresh(), $this->ownParams($tr));
+            if ($this->selectImpl($tr, $b, $targs, $inf) !== null) {
+                return $this->normalize(Ty::proj($tr, $b, $targs, $name), $inf);
+            }
+        }
+        throw $this->err("ambiguous associated type `$name` for `$b`", $node);
+    }
+
+    // The type a projection stands for: the impl's `type Name = ..` once the
+    // self type is concrete, or a `T: Trait<Name = X>` bound for a
+    // parameter; otherwise the projection itself.
+    public function normalize(TyProj $p, Infer $inf): Ty {
+        $self = $inf->shallow($p->self);
+        if ($self instanceof TyInfer) return $p;
+        if ($self instanceof TyParam) {
+            foreach ($this->boundsOf($self) as $bound) {
+                if ($bound[0] === $p->trait && isset($bound[2][$p->name])) return $bound[2][$p->name];
+            }
+            return $p;
+        }
+        if ($self instanceof TyProj) {
+            $n = $this->normalize($self, $inf);
+            if ($n === $self) return $p;
+            return $this->normalize(Ty::proj($p->trait, $n, $p->args, $p->name), $inf);
+        }
+        $sel = $this->selectImpl($p->trait, $self, $p->args, $inf);
+        if ($sel === null) return $p;
+        [$im, $implArgs] = $sel;
+        $item = $im->assoc[$p->name] ?? null;
+        if ($item !== null && $item->kind === 'type' && $item->syn['type'] !== null) {
+            $ty = $this->lowerTy($item->syn['type'], $this->envFor($item));
+            $map = [];
+            foreach ($this->ownParams($im) as $i => $prm) $map[$prm->owner . ':' . $prm->index] = $implArgs[$i];
+            return $this->normalizeDeep(Ty::subst($ty, $map), $inf);
+        }
+        $default = $p->trait->assoc[$p->name] ?? null;
+        if ($default !== null && $default->syn['type'] !== null) {
+            $ty = $this->lowerTy($default->syn['type'], $this->envFor($default));
+            return $this->normalizeDeep(Ty::subst($ty, [$p->trait->id . ':-1' => $self]), $inf);
+        }
+        return $p;
+    }
+
+    public function normalizeDeep(Ty $t, Infer $inf): Ty {
+        if ($t instanceof TyProj) {
+            $n = $this->normalize($t->map(fn(Ty $c) => $this->normalizeDeep($c, $inf)), $inf);
+            return $n instanceof TyProj ? $n : $this->normalizeDeep($n, $inf);
+        }
+        if (!$t->children()) return $t;
+        return $t->map(fn(Ty $c) => $this->normalizeDeep($c, $inf));
+    }
+
+    // For code generation: a type with every projection resolved.
+    public function concrete(Ty $t): Ty {
+        if (!str_contains($t->key, ' as ')) return $t;
+        $inf = new Infer();
+        $inf->normalizer = fn(TyProj $p, Infer $i) => $this->normalize($p, $i);
+        return $this->normalizeDeep($t, $inf);
+    }
+
     // ---- traits --------------------------------------------------------------------------------------
 
     private array $boundsCache = [];
@@ -2128,6 +2289,7 @@ final class Lower {
         $targs = array_slice($args, 1, $n);
         $fnArgs = array_slice($args, 1 + $n);
         $inf = new Infer();
+        $inf->normalizer = fn(TyProj $p, Infer $i) => $this->normalize($p, $i);
         $sel = $this->selectImpl($trait, $self, $targs, $inf);
         if ($sel === null) throw new RustError("the trait bound `$self: {$trait->name}` is not satisfied");
         [$im, $implArgs] = $sel;

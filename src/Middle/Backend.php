@@ -81,7 +81,7 @@ final class Backend {
     // ---- layout ---------------------------------------------------------------------------
 
     private function ty(Ty $t): Ty {
-        return Ty::subst($t, $this->map);
+        return $this->lower->concrete(Ty::subst($t, $this->map));
     }
 
     public function layout(Ty $t): Layout {

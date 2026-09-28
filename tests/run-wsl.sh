@@ -53,6 +53,12 @@ if [ "${1:-}" = "--all" ]; then
     (cd "$dest" && php tools/core-macro-oracle.php) || status=1
     echo; echo "== random programs vs rustc"
     (cd "$dest" && php tools/diff-fuzz.php 150 21) || status=1
+    echo; echo "== new pipeline on rustc's minicore"
+    if [ -f "$dest/corpus/minicore/minicore.rs" ]; then
+        (cd "$dest" && php tools/minicore.php) || status=1
+    else
+        echo "skipped (bash tools/fetch-minicore.sh)"
+    fi
     echo; echo "== new pipeline (src/Middle) on the suite"
     (cd "$dest" && php tools/np-parity.php | head -n 1; php tools/np-parity.php >/dev/null) || status=1
     exit $status

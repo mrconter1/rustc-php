@@ -20,7 +20,7 @@ class CrateExpander {
 
     // Implemented inside the compiler, not in Rust.
     public const BUILTINS = [
-        'asm', 'global_asm', 'llvm_asm', 'assert', 'cfg', 'cfg_match', 'column', 'compile_error', 'concat',
+        'asm', 'global_asm', 'llvm_asm', 'assert', 'cfg', 'cfg_match', 'cfg_select', 'column', 'compile_error', 'concat',
         'concat_idents', 'concat_bytes', 'const_format_args', 'env', 'file', 'format_args', 'format_args_nl',
         'include', 'include_bytes', 'include_str', 'line', 'log_syntax', 'module_path', 'option_env',
         'stringify', 'trace_macros', 'type_ascribe', 'offset_of', 'core_panic', 'std_panic', 'unreachable_2015',
@@ -363,6 +363,35 @@ class CrateExpander {
         $panic = fn(string $message) => [...$path('crate', 'panicking', 'panic'), $t('LPAREN', '('),
                                          $t('STR_LIT', $message), $t('RPAREN', ')')];
 
+        // cfg_select! { pred => { .. } ... _ => { .. } }: the first arm whose
+        // predicate holds (newer than 1.74; rustc's minicore uses it)
+        if ($name === 'cfg_select') {
+            $i = 0;
+            $n = count($input);
+            while ($i < $n) {
+                $pred = [];
+                while ($i < $n && $input[$i]->type !== 'FAT_ARROW') $pred[] = $input[$i++];
+                $i++; // =>
+                if (($input[$i] ?? null)?->type !== 'LBRACE') return null;
+                $depth = 0;
+                $body = [];
+                for (; $i < $n; $i++) {
+                    $tt = $input[$i]->type;
+                    if ($tt === 'LBRACE' || $tt === 'LPAREN' || $tt === 'LBRACKET') { if ($depth++ === 0) continue; }
+                    if ($tt === 'RBRACE' || $tt === 'RPAREN' || $tt === 'RBRACKET') { if (--$depth === 0) { $i++; break; } }
+                    $body[] = $input[$i];
+                }
+                if (($input[$i] ?? null)?->type === 'COMMA') $i++;
+                $holds = count($pred) === 1 && $pred[0]->value === '_';
+                if (!$holds) {
+                    $ptoks = [...$pred, $t('EOF', null)];
+                    $pos = 0;
+                    $holds = $this->cfgPredicate($ptoks, $pos);
+                }
+                if ($holds) return $body;
+            }
+            return [];
+        }
         if ($name === 'cfg' && $input) {
             $tokens = [...$input, $t('EOF', null)];
             $pos = 0;
