@@ -1,6 +1,7 @@
 <?php
 
 require_once __DIR__ . '/../src/Syntax/SynParser.php';
+require_once __DIR__ . '/../src/Syntax/Lowering.php';
 require_once __DIR__ . '/ExprFuzz.php';
 
 // Checks for the full-grammar parser (src/Syntax/SynParser.php), run by
@@ -22,6 +23,35 @@ class SyntaxChecks {
             }
         }
         return true;
+    }
+
+    // Every test file the old parser (src/Parser.php) accepts must lower to
+    // exactly the same AST from the full-grammar parser. Positions ignored.
+    public static function lowering(string $cases_dir): string|true {
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($cases_dir, FilesystemIterator::SKIP_DOTS));
+        $checked = 0;
+        foreach ($it as $f) {
+            if ($f->getExtension() !== 'rs') continue;
+            $source = file_get_contents($f->getPathname());
+            try {
+                $old = (new Parser((new Lexer($source))->tokenize()))->parse();
+            } catch (Throwable) {
+                continue;
+            }
+            $name = substr(str_replace('\\', '/', $f->getPathname()), strlen($cases_dir) + 1);
+            $checked++;
+            try {
+                $tokens = (new Lexer($source))->tokenize();
+                $new = (new Lowering())->lower((new SynParser($tokens))->parseFile(), $tokens);
+            } catch (Throwable $e) {
+                $failures[] = "$name: lowering failed: " . $e->getMessage();
+                continue;
+            }
+            $diff = AstCompare::diff($old, $new);
+            if ($diff !== null) $failures[] = "$name: lowered AST differs at $diff";
+        }
+        if (empty($failures)) return $checked > 0 ? true : 'no files checked';
+        return count($failures) . " of $checked files differ, e.g.\n    " . implode("\n    ", array_slice($failures, 0, 8));
     }
 
     public static function precedence(int $seed, int $count): string|true {

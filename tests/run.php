@@ -89,6 +89,7 @@ function builtinTests(): array {
         'lexer/cases'      => fn() => LexerCases::run(),
         'syntax/suite'      => fn() => SyntaxChecks::suite(__DIR__ . '/cases'),
         'syntax/precedence' => fn() => SyntaxChecks::precedence(FUZZ_SEED, FUZZ_COUNT),
+        'lowering/suite'    => fn() => SyntaxChecks::lowering(__DIR__ . '/cases'),
     ];
 }
 

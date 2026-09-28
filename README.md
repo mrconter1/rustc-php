@@ -178,6 +178,10 @@ On Windows, `wsl bash tests/run-wsl.sh --core [--update|-v]` runs it from the WS
 
 The stages are `lex`, `syntax` (the full-grammar parser in `src/Syntax/SynParser.php`), `parse` (the older parser in `src/Parser.php`, which feeds the back end and only covers what can be compiled) and `roundtrip` (print that AST back and parse it again). The report groups failures by error, most common first, so the top line is the change that unblocks the most files. It also measures each stage's speed in lines per second and extrapolates to all of `core`, both on the `core` files that pass and on the test suite programs, including the full compile pipeline.
 
+### Front end
+
+The compiler parses with the full-grammar parser (`src/Syntax/SynParser.php`) and lowers its syntax tree to the AST the back end compiles (`src/Syntax/Lowering.php`); anything the back end cannot handle yet is reported as "not supported by the back end yet". The original subset parser (`src/Parser.php`) is kept as a reference: the `lowering/suite` test requires that every test file it accepts lowers to exactly the same AST, and `RUSTC_PHP_FRONTEND=old` compiles with it.
+
 ### Macro expansion
 
 `src/Syntax/CrateExpander.php` loads a whole crate from its root file (following `mod` declarations and `#[path]`, evaluating `#[cfg]` for x86_64 Linux) and expands every `macro_rules!` and macro 2.0 invocation with `src/Syntax/MacroRules.php`: all fragment kinds, nested repetitions with separators, `$crate`, and metavariable expressions (`${index()}`, `${ignore(x)}`, `${count(x)}`). Compiler built-ins (`concat!`, `format_args!`, ...) are recognised but not expanded yet.

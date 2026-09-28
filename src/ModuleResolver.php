@@ -3,6 +3,7 @@
 require_once __DIR__ . '/Token.php';
 require_once __DIR__ . '/Lexer.php';
 require_once __DIR__ . '/Parser.php';
+require_once __DIR__ . '/Syntax/Lowering.php';
 require_once __DIR__ . '/Ast.php';
 
 class ModuleResolver {
@@ -285,8 +286,16 @@ class ModuleResolver {
         $this->collectImportedNames($tree, $extra_struct, $extra_enum);
 
         $tokens = $tree['tokens'];
-        $parser = new Parser($tokens, $extra_struct, $extra_enum);
-        $tree['ast'] = $parser->parse();
+        if (getenv('RUSTC_PHP_FRONTEND') === 'old') {
+            // The original subset parser, kept as the reference the lowering
+            // is checked against (tests: lowering/suite).
+            $parser = new Parser($tokens, $extra_struct, $extra_enum);
+            $tree['ast'] = $parser->parse();
+        } else {
+            // The full-grammar parser, lowered to the AST the back end takes.
+            $syntax = (new SynParser($tokens))->parseFile();
+            $tree['ast'] = (new Lowering($extra_struct, $extra_enum))->lower($syntax, $tokens);
+        }
 
         foreach ($tree['children'] as &$child) {
             $this->parseAllModules($child);
