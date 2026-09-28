@@ -30,6 +30,15 @@ function rustcRun(string $program, string $rustc, string $cache, string $work): 
 
 function oursRun(string $program, string $work): array {
     file_put_contents("$work/o.rs", $program);
+    // DIFF_PIPELINE=new: compile with the new pipeline (src/Middle) instead
+    if (getenv('DIFF_PIPELINE') === 'new') {
+        exec('RUSTC_PHP_PIPELINE=new php ' . escapeshellarg(__DIR__ . '/../rustc.php') . ' ' . escapeshellarg("$work/o.rs")
+             . ' -o ' . escapeshellarg("$work/o") . ' 2>&1', $out, $code);
+        if ($code !== 0) return ['we could not compile it: ' . implode(' ', array_slice($out, 0, 2)), -1];
+        $lines = [];
+        exec('timeout 10 ' . escapeshellarg("$work/o") . ' 2>/dev/null', $lines, $exit);
+        return [$lines, $exit];
+    }
     try {
         $ast = (new ModuleResolver())->resolve("$work/o.rs");
         $ast = (new ForLoopDesugar())->desugar($ast);

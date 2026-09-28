@@ -53,6 +53,8 @@ if [ "${1:-}" = "--all" ]; then
     (cd "$dest" && php tools/core-macro-oracle.php) || status=1
     echo; echo "== random programs vs rustc"
     (cd "$dest" && php tools/diff-fuzz.php 150 21) || status=1
+    echo; echo "== random programs vs rustc, new pipeline"
+    (cd "$dest" && DIFF_PIPELINE=new php tools/diff-fuzz.php 150 21) || status=1
     echo; echo "== new pipeline on rustc's minicore"
     if [ -f "$dest/corpus/minicore/minicore.rs" ]; then
         (cd "$dest" && php tools/minicore.php) || status=1

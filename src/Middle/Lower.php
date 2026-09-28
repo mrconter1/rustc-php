@@ -728,6 +728,16 @@ final class Lower {
         if ($t instanceof TyRef) return !$t->mut;
         if ($t instanceof TyTuple) { foreach ($t->elems as $e) if (!$this->isCopy($e)) return false; return true; }
         if ($t instanceof TyArray) return $this->isCopy($t->elem);
+        // with a `copy` lang item (core, minicore) the trait system decides:
+        // `impl Copy for X {}`, supertraits (`T: Int` where `trait Int: Copy`)
+        $copy = $this->r->langItems['copy'] ?? null;
+        if ($copy !== null && ($t instanceof TyAdt || $t instanceof TyParam || $t instanceof TyOpaque || $t instanceof TyProj)) {
+            if ($t instanceof TyAdt && in_array('Copy', $t->def->derives, true)) {
+                foreach ($t->args as $arg) if (!$this->isCopy($arg)) return false;
+                return true;
+            }
+            return $this->implements($t, $copy, [], $this->inf);
+        }
         if ($t instanceof TyAdt) {
             // #[derive(Copy)] adds `T: Copy` for every parameter
             if (!in_array('Copy', $t->def->derives, true)) return false;
@@ -1157,7 +1167,21 @@ final class Lower {
 
     // Resolves a value path to [Def, generic args (fresh where not given), Self type].
     private function resolveValue(array $path, array $node): array {
-        if ($path['k'] === 'QPath') throw $this->err('Qualified paths are not supported yet', $node);
+        if ($path['k'] === 'QPath') {
+            // <T as Trait>::f, <T>::f
+            if (count($path['segs']) !== 1) throw $this->err('This qualified path is not supported yet', $node);
+            $self = $this->lowerTy($path['self'], $this->env);
+            $seg = $path['segs'][0];
+            if ($path['trait'] === null) return $this->assocValue($self, $seg, $node);
+            $tr = $this->traitRef($path['trait'], $this->env, $node) ?? throw $this->err('cannot find trait in this scope', $node);
+            $item = $tr[0]->assoc[$seg['name']] ?? throw $this->err("cannot find `{$seg['name']}` in trait `{$tr[0]->name}`", $node);
+            $fnArgs = [];
+            foreach ($seg['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
+            $fnArgs = $this->fillArgs($this->ownParams($item), $fnArgs, $node);
+            $targs = $tr[1];
+            while (count($targs) < count($this->ownParams($tr[0]))) $targs[] = $this->inf->fresh();
+            return [$item, [$self, ...$targs, ...$fnArgs], $self];
+        }
         $segs = $path['segs'];
         $names = array_map(fn($s) => $s['name'], $segs);
         // `Self::x` and `T::x` start at a type
@@ -1670,7 +1694,7 @@ final class Lower {
         }
         if ($e['op'] === '-') {
             if ($t instanceof TyInt && !$t->signed) throw $this->err("cannot apply unary operator `-` to type `{$t->name}`", $e);
-            if (!($t instanceof TyInt || $t instanceof TyInfer)) throw $this->err("cannot apply unary operator `-` to type `" . $this->inf->deep($t) . "`", $e);
+            if (!($t instanceof TyInt || $t instanceof TyFloat || $t instanceof TyInfer)) throw $this->err("cannot apply unary operator `-` to type `" . $this->inf->deep($t) . "`", $e);
             if ($t instanceof TyInfer) {
                 $this->pendingChecks[] = function () use ($t, $e) {
                     $d = $this->inf->deep($t, true);
@@ -2234,7 +2258,41 @@ final class Lower {
                 $this->bb = $ok;
                 return array_map(fn($fb) => [$fb[0], $fb[1], null], $first ?? []);
         }
+        if ($pat['k'] === 'SlicePat') return $this->matchSlice($pat, $p, $t, $fail, $mode);
         throw $this->err("The pattern {$pat['k']} is not supported by the new pipeline yet", $pat);
+    }
+
+    // `[a, b, .., z]` against an array or a slice: the length, then each
+    // element by index (from the end for those after the `..`).
+    private function matchSlice(array $pat, Place $p, Ty $t, int $fail, string $mode): array {
+        if (!$t instanceof TyArray && !$t instanceof TySlice) throw $this->err('expected an array or slice, found `' . $this->inf->deep($t) . '`', $pat);
+        $elems = $pat['elems'];
+        $rest = null;
+        foreach ($elems as $i => $el) {
+            if ($el['k'] === 'RestPat' || ($el['k'] === 'IdentPat' && ($el['sub']['k'] ?? null) === 'RestPat')) $rest = $i;
+        }
+        $n = count($elems) - ($rest === null ? 0 : 1);
+        $usize = Ty::int('usize');
+        $len = $this->temp($usize);
+        $this->assign($len, ['len', $p]);
+        $ok = $this->temp(Ty::bool());
+        $this->assign($ok, ['bin', $rest === null ? '==' : '>=', ['copy', $len], ['const', $usize, $n]]);
+        $this->branchOrFail(['copy', $ok], $fail);
+        $binds = [];
+        foreach ($elems as $i => $el) {
+            if ($i === $rest) {
+                if ($el['k'] === 'IdentPat') throw $this->err('binding the rest of a slice (`x @ ..`) is not supported yet', $pat);
+                continue;
+            }
+            $idx = $this->temp($usize);
+            if ($rest !== null && $i > $rest) {
+                $this->assign($idx, ['bin', '-', ['copy', $len], ['const', $usize, count($elems) - $i]]);
+            } else {
+                $this->assign($idx, ['use', ['const', $usize, $i]]);
+            }
+            array_push($binds, ...$this->matchPattern($el, $p->project('index', $idx->local, $t->elem), $t->elem, $fail, $mode));
+        }
+        return $binds;
     }
 
     private function branchOrFail(array $cond, int $fail): void {
