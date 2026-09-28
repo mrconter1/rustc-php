@@ -1247,6 +1247,8 @@ final class Lower {
                 $t = $this->inf->shallow($this->body->placeTy($p));
                 if ($t instanceof TyRef || $t instanceof TyPtr) return $p->project('deref', null, $t->inner);
                 if ($this->isLang($t, 'Box')) return $this->derefStep($p, $t, $e)[0];
+                $step = $this->derefTrait($p, $t, $e);
+                if ($step !== null) return $step[0];
                 throw $this->err('type `' . $this->inf->deep($t) . '` cannot be dereferenced', $e);
             case 'Field':
                 $p = $this->autoderef($this->placeOrTemp($e['expr'], null));
@@ -1323,7 +1325,22 @@ final class Lower {
             $sp = $this->opPlace($s);
             return [$sp->project('deref', null, Ty::str()), Ty::str()];
         }
-        return null;
+        return $this->derefTrait($p, $t, $node ?? ['l' => null]);
+    }
+
+    // `*x` for a type with a Deref impl: `*Deref::deref(&x)`.
+    private function derefTrait(Place $p, Ty $t, array $node): ?array {
+        $trait = $this->r->langItems['deref'] ?? null;
+        $fn = $trait?->assoc['deref'] ?? null;
+        if ($fn === null || $t instanceof TyInfer || $t instanceof TyRef || $t instanceof TyPtr) return null;
+        if (!$t instanceof TyParam && $this->selectImpl($trait, $t, [], $this->inf) === null) return null;
+        if ($t instanceof TyParam && !$this->implements($t, $trait, [], $this->inf)) return null;
+        $r = $this->temp(Ty::ref($t));
+        $this->assign($r, ['ref', false, $p]);
+        $res = $this->traitCall($fn, [$t], [['copy', $r]], $node);
+        $rt = $this->inf->shallow($this->opTy($res));
+        if (!$rt instanceof TyRef) return null;
+        return [$this->opPlace($res)->project('deref', null, $rt->inner), $this->inf->shallow($rt->inner)];
     }
 
     // Calls an inherent `&self` method of a prelude type on the value at $p.
@@ -1389,10 +1406,17 @@ final class Lower {
                 return $this->binOp($op, $this->use($pa), $this->use($pb), $sa->inner, $sb->inner, $e);
             }
         }
+        if (!$this->isPrimOperand($sa) && !($sa instanceof TyInfer) && !($sa instanceof TyPtr && $cmp)
+            && !($sa instanceof TyTuple && $sa->isUnit() && $cmp)
+            && !($sa instanceof TyRef && $this->inf->shallow($sa->inner) instanceof TyStr && $cmp)) {
+            $via = $this->operatorCall($op, $a, $b, $at, $bt, $e);
+            if ($via !== null) return $via;
+        }
         if (!$shift) $this->unifyOrFail($at, $bt, $e);
         $t = $this->inf->shallow($at);
         $scalar = $t instanceof TyInt || ($t instanceof TyInfer && $t->int) || $t instanceof TyBool || $t instanceof TyChar
-            || ($t instanceof TyInfer && !$cmp);
+            || $t instanceof TyFloat || ($t instanceof TyInfer && !$cmp);
+        if ($t instanceof TyFloat && $shift) throw $this->err("no implementation for `$t $op " . $this->inf->deep($bt) . "`", $e);
         if ($t instanceof TyRef && $cmp && $this->inf->shallow($t->inner) instanceof TyStr) {
             if ($op !== '==' && $op !== '!=') throw $this->err('Ordering strings is not supported yet', $e);
             $res = $this->temp(Ty::bool());
@@ -1421,6 +1445,52 @@ final class Lower {
         return ['copy', $res];
     }
 
+    private function isPrimOperand(Ty $t): bool {
+        return $t instanceof TyInt || $t instanceof TyFloat || $t instanceof TyBool || $t instanceof TyChar
+            || ($t instanceof TyInfer && $t->int);
+    }
+
+    private const OP_TRAITS = [
+        '+' => ['add', 'add'], '-' => ['sub', 'sub'], '*' => ['mul', 'mul'], '/' => ['div', 'div'], '%' => ['rem', 'rem'],
+        '&' => ['bitand', 'bitand'], '|' => ['bitor', 'bitor'], '^' => ['bitxor', 'bitxor'], '<<' => ['shl', 'shl'], '>>' => ['shr', 'shr'],
+        '==' => ['eq', 'eq'], '!=' => ['eq', 'ne'],
+        '<' => ['partial_ord', 'lt'], '<=' => ['partial_ord', 'le'], '>' => ['partial_ord', 'gt'], '>=' => ['partial_ord', 'ge'],
+    ];
+
+    // `a + b` on a type that is not primitive: `Add::add(a, b)`, and
+    // `a == b`: `PartialEq::eq(&a, &b)` (the operator lang item traits).
+    // Null when the crate has no such lang item.
+    private function operatorCall(string $op, array $a, array $b, Ty $at, Ty $bt, array $e): ?array {
+        [$lang, $method] = self::OP_TRAITS[$op];
+        $trait = $this->r->langItems[$lang] ?? null;
+        $fn = $trait?->assoc[$method] ?? null;
+        if ($fn === null) return null;
+        $cmp = in_array($op, ['==', '!=', '<', '<=', '>', '>='], true);
+        $rhs = count($this->ownParams($trait)) > 0 ? [$bt] : [];
+        if ($cmp) {
+            $ra = $this->temp(Ty::ref($at));
+            $this->assign($ra, ['ref', false, $this->opPlace($a)]);
+            $rb = $this->temp(Ty::ref($bt));
+            $this->assign($rb, ['ref', false, $this->opPlace($b)]);
+            return $this->traitCall($fn, [$at, ...$rhs], [['copy', $ra], ['copy', $rb]], $e);
+        }
+        return $this->traitCall($fn, [$at, ...$rhs], [$a, $b], $e);
+    }
+
+    // Calls trait method $fn with generic args (Self, trait params, own) on
+    // already evaluated operands.
+    private function traitCall(Def $fn, array $args, array $ops, array $node): array {
+        $sig = $this->sig($fn);
+        $map = $this->argMap($fn, [...$args, ...array_map(fn() => $this->inf->fresh(), $this->ownParams($fn))]);
+        $ret = $this->normalizeDeep(Ty::subst($sig['ret'], $map), $this->inf);
+        $allArgs = [...$args, ...array_map(fn() => $this->inf->fresh(), $this->ownParams($fn))];
+        $dest = $this->temp($ret);
+        $next = $this->body->newBlock();
+        $this->term(['call', ['method', $fn, $allArgs], $ops, $dest, $next]);
+        $this->bb = $next;
+        return $this->use($dest);
+    }
+
     // An operand that is a place, or a temp holding it.
     private function opPlace(array $op): Place {
         if ($op[0] !== 'const') return $op[1];
@@ -1443,6 +1513,11 @@ final class Lower {
         }
         $a = $this->expr($e['expr'], $expect);
         $t = $this->inf->shallow($this->opTy($a));
+        if (!$this->isPrimOperand($t) && !$t instanceof TyInfer) {
+            $trait = $this->r->langItems[$e['op'] === '-' ? 'neg' : 'not'] ?? null;
+            $fn = $trait?->assoc[$e['op'] === '-' ? 'neg' : 'not'] ?? null;
+            if ($fn !== null) return $this->traitCall($fn, [$t], [$a], $e);
+        }
         if ($e['op'] === '-') {
             if ($t instanceof TyInt && !$t->signed) throw $this->err("cannot apply unary operator `-` to type `{$t->name}`", $e);
             if (!($t instanceof TyInt || $t instanceof TyInfer)) throw $this->err("cannot apply unary operator `-` to type `" . $this->inf->deep($t) . "`", $e);
@@ -1472,6 +1547,20 @@ final class Lower {
         $bin = substr($e['op'], 0, -1);
         $shift = $bin === '<<' || $bin === '>>';
         $b = $this->operandOf($this->expr($e['rhs'], $shift ? null : $pt));
+        $spt = $this->inf->shallow($pt);
+        if (!$this->isPrimOperand($spt) && !$spt instanceof TyInfer) {
+            [$lang, $method] = self::OP_TRAITS[$bin];
+            $trait = $this->r->langItems[$lang . '_assign'] ?? null;
+            $fn = $trait?->assoc[$method . '_assign'] ?? null;
+            if ($fn !== null) {
+                $this->checkBorrowMut($p, $e);
+                $r = $this->temp(Ty::ref($pt, true));
+                $this->assign($r, ['ref', true, $p]);
+                $rhs = count($this->ownParams($trait)) > 0 ? [$this->opTy($b)] : [];
+                $this->traitCall($fn, [$pt, ...$rhs], [['move', $r], $b], $e);
+                return $this->unit();
+            }
+        }
         $this->checkAssignable($p, $e);
         $cur = $this->temp($pt);
         $this->assign($cur, ['use', ['copy', $p]]);
@@ -2318,11 +2407,46 @@ final class Lower {
     public function implements(Ty $t, Def $trait, array $targs, Infer $inf): bool {
         $t = $inf->shallow($t);
         if ($t instanceof TyInfer) return true;
+        $builtin = $this->builtinImpl($t, $trait, $inf);
+        if ($builtin !== null) return $builtin;
         if ($t instanceof TyParam) {
             foreach ($this->boundsOf($t) as [$tr]) if ($tr === $trait) return true;
             return false;
         }
         return $this->selectImpl($trait, $t, $targs, $inf) !== null;
+    }
+
+    // Traits the compiler implements itself, known by their lang item (or,
+    // for auto traits, by being `auto`): true / false, or null to look for an
+    // impl as usual.
+    private function builtinImpl(Ty $t, Def $trait, Infer $inf): ?bool {
+        $lang = $trait->syn['lang'] ?? null;
+        if (in_array('auto', $trait->syn['quals'] ?? [], true)) return true; // Send, Sync, Unpin, Freeze, ...
+        switch ($lang) {
+            case 'sized':
+                if ($t instanceof TyParam) return null; // from its bounds (?Sized opts out)
+                return !($t instanceof TyStr || $t instanceof TySlice);
+            case 'pointee_sized': case 'meta_sized': case 'destruct': case 'pointee_trait': case 'discriminant_kind':
+            case 'tuple_trait':
+                return $lang === 'tuple_trait' ? ($t instanceof TyTuple || $t instanceof TyParam ? null : false) : true;
+            case 'fn': case 'fn_mut': case 'fn_once':
+                if ($t instanceof TyClosure || $t instanceof TyFnDef || $t instanceof TyFnPtr) return true;
+                return null;
+            case 'copy': case 'clone':
+                // primitives, shared references, raw pointers, fn items and
+                // pointers, and tuples / arrays / closures of Copy things
+                if ($t instanceof TyInt || $t instanceof TyFloat || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyNever
+                    || $t instanceof TyPtr || $t instanceof TyFnDef || $t instanceof TyFnPtr || ($t instanceof TyRef && !$t->mut)) return true;
+                if ($t instanceof TyTuple || $t instanceof TyArray || $t instanceof TyClosure) {
+                    foreach ($t->children() as $c) {
+                        if ($c instanceof TyConst) continue;
+                        if (!$this->implements($c, $trait, [], $inf)) return false;
+                    }
+                    return true;
+                }
+                return null;
+        }
+        return null;
     }
 
     // The impl of $trait<$targs> for $t: [impl Def, impl args], binding the
