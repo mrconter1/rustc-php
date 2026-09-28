@@ -63,6 +63,11 @@
             "ops/drop.rs",
             "primitive.rs",
             "sync/mod.rs"
+        ],
+        "roundtrip": [
+            "ops/drop.rs",
+            "primitive.rs",
+            "sync/mod.rs"
         ]
     }
 }

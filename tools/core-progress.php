@@ -7,8 +7,8 @@
 //
 // Fetch the corpus first with `bash tools/fetch-core.sh`.
 //
-// Each file is run through the stages in order (lex, then parse) and stops at
-// the first failure. The baseline in tests/core-baseline.json lists the files
+// Each file is run through the stages in order (lex, parse, roundtrip) and
+// stops at the first failure. The baseline in tests/core-baseline.json lists the files
 // that passed each stage; a file that passed before and fails now is a
 // regression and makes this exit 1.
 //
@@ -17,7 +17,9 @@
 // per process so the crash is pinned to the file that caused it.
 
 const VERSION       = '1.74.0';
-const STAGES        = ['lex', 'parse'];
+// roundtrip: print the parsed AST back to Rust and parse it again; the two
+// ASTs must match (see src/AstPrinter.php).
+const STAGES        = ['lex', 'parse', 'roundtrip'];
 const FILE_TIME_SEC = 30;
 
 $root     = dirname(__DIR__);
@@ -36,6 +38,7 @@ require_once "$root/src/OwnershipChecker.php";
 require_once "$root/src/X86.php";
 require_once "$root/src/CodeGen/CodeGen.php";
 require_once "$root/src/Elf.php";
+require_once "$root/src/AstPrinter.php";
 
 set_error_handler(function (int $level, string $message, string $file, int $line): bool {
     if (!(error_reporting() & $level)) return false;
@@ -78,12 +81,12 @@ $elapsed = (hrtime(true) - $start) / 1e9;
 
 $total = count($files);
 echo "core " . VERSION . ": $total files\n\n";
-printf("%-8s %6s %8s\n", 'stage', 'files', 'share');
+printf("%-10s %6s %8s\n", 'stage', 'files', 'share');
 $passing = [];
 foreach (STAGES as $stage) {
     $passing[$stage] = array_keys(array_filter($results, fn($r) => in_array($stage, $r['passed'], true)));
     $n = count($passing[$stage]);
-    printf("%-8s %6d %7.1f%%\n", $stage, $n, 100 * $n / $total);
+    printf("%-10s %6d %7.1f%%\n", $stage, $n, 100 * $n / $total);
 }
 printf("\nWall time: %.1fs (parallel)\n", $elapsed);
 
@@ -94,7 +97,7 @@ printf("\nWall time: %.1fs (parallel)\n", $elapsed);
 $core_lines = array_sum(array_column($results, 'lines'));
 $throughput = [];
 echo "\nCost (serial, on files that pass the stage):\n";
-printf("  %-8s %8s %9s %11s %14s\n", 'stage', 'lines', 'time', 'lines/s', 'all of core');
+printf("  %-10s %8s %9s %11s %14s\n", 'stage', 'lines', 'time', 'lines/s', 'all of core');
 foreach (STAGES as $stage) {
     $lines = 0;
     $ms    = 0.0;
@@ -104,11 +107,11 @@ foreach (STAGES as $stage) {
         $ms    += $r['ms'][$stage];
     }
     if ($lines === 0 || $ms <= 0) {
-        printf("  %-8s %8s\n", $stage, '-');
+        printf("  %-10s %8s\n", $stage, '-');
         continue;
     }
     $throughput[$stage] = $lines / ($ms / 1000);
-    printf("  %-8s %8d %8.2fs %11s %13.1fs\n", $stage, $lines, $ms / 1000,
+    printf("  %-10s %8d %8.2fs %11s %13.1fs\n", $stage, $lines, $ms / 1000,
            number_format($throughput[$stage]), $core_lines / $throughput[$stage]);
 }
 // Until most of core parses, the core sample is too small to trust, so also
@@ -135,7 +138,7 @@ foreach (new RecursiveIteratorIterator(new RecursiveDirectoryIterator("$root/tes
 foreach (['lex', 'parse', 'compile'] as $stage) {
     if ($ref_ms[$stage] <= 0) continue;
     $rate = $ref_lines / ($ref_ms[$stage] / 1000);
-    printf("  %-8s %8d %8.2fs %11s %13.1fs   (test suite programs)\n", $stage, $ref_lines,
+    printf("  %-10s %8d %8.2fs %11s %13.1fs   (test suite programs)\n", $stage, $ref_lines,
            $ref_ms[$stage] / 1000, number_format($rate), $core_lines / $rate);
 }
 
@@ -198,7 +201,10 @@ if ($update || $baseline === null) {
         file_put_contents($history, "date,commit,version,files," . implode(',', STAGES) . ","
             . implode(',', array_map(fn($s) => "{$s}_lines_per_s", STAGES)) . ",peak_mb\n");
     }
-    $commit = trim((string)@shell_exec('git -C ' . escapeshellarg($root) . ' rev-parse --short HEAD'));
+    // run-wsl.sh runs from a copy without .git and passes the commit in.
+    $commit = getenv('RUSTC_PHP_COMMIT')
+        ?: trim((string)@shell_exec('git -C ' . escapeshellarg($root) . ' rev-parse --short HEAD 2>&1'));
+    if (!preg_match('/^[0-9a-f]{7,40}$/', $commit)) $commit = '';
     $row = [date('Y-m-d'), $commit, VERSION, $total];
     foreach (STAGES as $s) $row[] = count($passing[$s]);
     foreach (STAGES as $s) $row[] = isset($throughput[$s]) ? (int)$throughput[$s] : '';
@@ -234,9 +240,18 @@ function checkFile(string $core_src, string $rel): array {
 
         $stage = 'parse';
         $t     = hrtime(true);
-        (new Parser($tokens))->parse();
+        $ast   = (new Parser($tokens))->parse();
         $result['ms']['parse'] = (hrtime(true) - $t) / 1e6;
         $result['passed'][] = 'parse';
+
+        $stage   = 'roundtrip';
+        $t       = hrtime(true);
+        $printed = (new AstPrinter())->print($ast);
+        $again   = (new Parser((new Lexer($printed))->tokenize()))->parse();
+        $diff    = AstCompare::diff($ast, $again);
+        if ($diff !== null) throw new RuntimeException("AST differs at $diff");
+        $result['ms']['roundtrip'] = (hrtime(true) - $t) / 1e6;
+        $result['passed'][] = 'roundtrip';
     } catch (Throwable $e) {
         $result['failed_stage'] = $stage;
         $result['error'] = firstLine($e->getMessage());

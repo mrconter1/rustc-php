@@ -15,13 +15,28 @@ src="$(cd "$(dirname "$0")/.." && pwd)"
 dest="/tmp/rustc-php-mirror"
 excludes=(--exclude .git --exclude test_out --exclude 'test_out_*' --exclude tests/.last-failed)
 
+sync() { rsync -a --delete "${excludes[@]}" "$src/" "$dest/"; }
+
+# wsl bash tests/run-wsl.sh --core [--update|-v]: the core progress harness,
+# from the mirror so its timings are not dominated by /mnt/c. The baseline
+# and history it may write are copied back into the working tree.
+if [ "${1:-}" = "--core" ]; then
+    shift
+    sync
+    status=0
+    commit="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || true)"
+    (cd "$dest" && RUSTC_PHP_COMMIT="$commit" php tools/core-progress.php "$@") || status=$?
+    cp "$dest/tests/core-baseline.json" "$src/tests/"
+    [ -f "$dest/tests/core-history.csv" ] && cp "$dest/tests/core-history.csv" "$src/tests/"
+    exit $status
+fi
+
 watch=0
 args=()
 for a in "$@"; do
     if [ "$a" = "--watch" ]; then watch=1; else args+=("$a"); fi
 done
 
-sync() { rsync -a --delete "${excludes[@]}" "$src/" "$dest/"; }
 run()  { (cd "$dest" && php tests/run.php "${args[@]}") || true; }
 
 if [ "$watch" = 0 ]; then

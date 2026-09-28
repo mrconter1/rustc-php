@@ -111,6 +111,11 @@ php tests/run.php --watch [filter]   # rerun whenever src/, std/, tests/ or rust
 
 A PHP warning or notice raised while compiling fails the test, since it means the compiler read something that was not there.
 
+Two parser checks run as part of the suite:
+
+- **Round trip.** Every test file that parses is printed back to Rust (`src/AstPrinter.php`) and parsed again; the two ASTs must match.
+- **`fuzz/expressions`.** 3000 random expression trees (fixed seed) are printed with Rust's precedence rules and parsed back. A parser that gets precedence or associativity wrong builds a different tree. The round trip cannot catch that on its own, because the printer prints the parser's wrong tree faithfully; here the tree comes first.
+
 On Linux the compiled binaries are run directly. On Windows every binary is run through `wsl`, which costs about a second per test, so the fastest option there is to run the whole suite inside WSL:
 
 ```
@@ -139,7 +144,11 @@ php tools/core-progress.php --update  # record the current result as the new bas
 php tools/core-progress.php -v        # list every failing file with its error
 ```
 
-The report groups failures by error, most common first, so the top line is the change that unblocks the most files. `tests/core-baseline.json` records which files passed each stage; commit it with `--update` whenever the numbers go up.
+On Windows, `wsl bash tests/run-wsl.sh --core [--update|-v]` runs it from the WSL mirror, where the timings are not dominated by `/mnt/c`, and copies the baseline back.
+
+The stages are `lex`, `parse` and `roundtrip` (print the AST back and parse it again). The report groups failures by error, most common first, so the top line is the change that unblocks the most files. It also measures each stage's speed in lines per second and extrapolates to all of `core`, both on the `core` files that pass and on the test suite programs, including the full compile pipeline.
+
+`tests/core-baseline.json` records which files passed each stage; commit it with `--update` whenever the numbers go up. Each `--update` also appends a row to `tests/core-history.csv`.
 
 ## What's not yet implemented
 

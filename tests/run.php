@@ -71,6 +71,13 @@ require_once $src_dir . '/OwnershipChecker.php';
 require_once $src_dir . '/X86.php';
 require_once $src_dir . '/CodeGen/CodeGen.php';
 require_once $src_dir . '/Elf.php';
+require_once $src_dir . '/AstPrinter.php';
+require_once __DIR__ . '/ExprFuzz.php';
+
+// Fixed seed so a failure reproduces; raise the count to search harder.
+const FUZZ_NAME  = 'fuzz/expressions';
+const FUZZ_SEED  = 1;
+const FUZZ_COUNT = 3000;
 
 if ($worker !== null) {
     // Worker: run our share of the files and report one JSON line per test.
@@ -98,7 +105,7 @@ $all_selected = !$patterns && !$only_failed;
 if ($only_failed) {
     $last  = file_exists(LAST_FAILED) ? file(LAST_FAILED, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [];
     $files = array_values(array_filter($files, fn($f) => in_array(testName($f, $cases_dir), $last, true)));
-    if (!$files) {
+    if (!$files && !in_array(FUZZ_NAME, $last, true)) {
         echo "No failures recorded from the last run.\n";
         exit(0);
     }
@@ -110,16 +117,18 @@ if ($patterns) {
         }
         return false;
     }));
-    if (!$files) {
+    if (!$files && !array_filter($patterns, fn($p) => str_contains(FUZZ_NAME, $p))) {
         echo "No tests match: " . implode(', ', $patterns) . "\n";
         exit(1);
     }
 }
 
 $start = hrtime(true);
-$jobs  = min($jobs, count($files));
+$jobs  = max(1, min($jobs, count($files)));
 
-if ($jobs === 1) {
+if (!$files) {
+    $results = [];
+} elseif ($jobs === 1) {
     $results = [];
     foreach ($files as $file) {
         $result = runOne($file, $cases_dir, $tmp_binary);
@@ -128,6 +137,17 @@ if ($jobs === 1) {
     @unlink($tmp_binary);
 } else {
     $results = runWorkers($jobs, $files);
+}
+
+// The expression fuzzer is one more test, run here rather than in a worker.
+$run_fuzz = $only_failed
+    ? in_array(FUZZ_NAME, $last, true)
+    : $all_selected || array_filter($patterns, fn($p) => str_contains(FUZZ_NAME, $p));
+if ($run_fuzz) {
+    $t = hrtime(true);
+    $r = (new ExprFuzz(FUZZ_SEED))->run(FUZZ_COUNT);
+    $results[] = ['name' => FUZZ_NAME, 'status' => $r === true ? 'pass' : 'fail',
+                  'reason' => $r === true ? null : $r, 'ms' => (hrtime(true) - $t) / 1e6];
 }
 
 usort($results, fn($a, $b) => strcmp($a['name'], $b['name']));
@@ -178,6 +198,31 @@ sort($record);
 file_put_contents(LAST_FAILED, $record ? implode("\n", array_unique($record)) . "\n" : '');
 
 exit($failed > 0 ? 1 : 0);
+
+// Parse the file, print the AST back to Rust, parse that, and require the same
+// AST. Files that do not parse on their own (a module that needs names from its
+// siblings, a test that expects a parse error) are skipped.
+function roundTrip(string $file): string|true {
+    try {
+        $ast = (new Parser((new Lexer(file_get_contents($file)))->tokenize()))->parse();
+    } catch (Throwable) {
+        return true;
+    }
+    $printed = (new AstPrinter())->print($ast);
+    try {
+        $again = (new Parser((new Lexer($printed))->tokenize()))->parse();
+    } catch (Throwable $e) {
+        return 'round trip: printed source does not parse: ' . $e->getMessage() . dumpPrinted($file, $printed);
+    }
+    $diff = AstCompare::diff($ast, $again);
+    return $diff === null ? true : "round trip: AST differs at $diff" . dumpPrinted($file, $printed);
+}
+
+function dumpPrinted(string $file, string $printed): string {
+    $path = sys_get_temp_dir() . '/roundtrip-' . basename(dirname($file)) . '-' . basename($file);
+    file_put_contents($path, $printed);
+    return " (printed source: $path)";
+}
 
 function testName(string $file, string $cases_dir): string {
     return str_replace('\\', '/', substr($file, strlen($cases_dir) + 1));
@@ -237,6 +282,10 @@ function runOne(string $file, string $cases_dir, string $tmp_binary): ?array {
             return null;
         }
         return ['name' => $name, 'status' => 'skip', 'reason' => null, 'ms' => 0];
+    }
+
+    if ($result === true) {
+        $result = roundTrip($file);
     }
 
     return [
