@@ -614,6 +614,11 @@ class Monomorphizer {
                     return $this->mangleStruct($parts[0], [$arg_type]);
                 }
             }
+            // A call to an ordinary function has its declared return type
+            // (`twice(f0(1, 2))` could not infer T; found by tools/diff-fuzz.php).
+            foreach ($this->concrete_fns as $fn) {
+                if ($fn->name === $expr->name && empty($fn->type_params)) return $fn->return_type;
+            }
             return null;
         }
         if ($expr instanceof StructLitNode) {

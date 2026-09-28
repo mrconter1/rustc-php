@@ -34,7 +34,10 @@ for ($i = 0; $i < $count; $i++) {
     $program = (new ProgramGen())->program();
     $theirs = rustcRun($program, $rustc, $cache, $work);
     $ours = oursRun($program, $work);
-    if ($theirs !== $ours) {
+    // Both rejecting it is agreement too (the generator should not make such
+    // programs, but that is its bug, not the compiler's).
+    $both_reject = $theirs[1] === -1 && $ours[1] === -1;
+    if ($theirs !== $ours && !$both_reject) {
         $failures++;
         $file = "$work/failing-$i.rs";
         file_put_contents($file, $program);
@@ -111,6 +114,14 @@ fn pick(v: i32) -> Option<i32> {
     }
 }
 
+fn bump(r: &mut i32, d: i32) {
+    *r = (*r + d) % 10007;
+}
+
+fn twice<T: Copy>(x: T) -> (T, T) {
+    (x, x)
+}
+
 RS;
 
     public function program(): string {
@@ -145,6 +156,36 @@ RS;
     private function statement(int $depth, int $fn_index): string {
         $mutable = array_values(array_filter($this->vars, fn($v) => $v[0] === 'v'));
         $target = $mutable ? $mutable[mt_rand(0, count($mutable) - 1)] : null;
+        $n = count($this->vars);
+        switch ($target === null ? 0 : mt_rand(0, 13)) {
+            case 7:
+                // a closure capturing a variable
+                return "    let c$n = |z: i32| (z * " . mt_rand(-9, 9) . " + $target) % 10007;\n"
+                     . "    $target = c$n(" . $this->expr(1, $fn_index) . ");\n";
+            case 8:
+                // a tuple and its fields
+                return "    let t$n = (" . $this->expr(1, $fn_index) . ", " . $this->expr(1, $fn_index) . ");\n"
+                     . "    $target = (t$n.0 - t$n.1) % 10007;\n";
+            case 9:
+                // a &mut parameter
+                // (the argument goes through a temporary: `bump(&mut v, v + 1)`
+                // is E0503 in rustc, and rejected here too)
+                return "    let d$n = " . $this->expr(1, $fn_index) . ";\n    bump(&mut $target, d$n);\n";
+            case 10:
+                // if let
+                return "    if let Some(q) = pick(" . $this->expr(1, $fn_index) . ") {\n        $target = (q + $target) % 10007;\n    }\n";
+            case 11:
+                // casts: through u8 truncates, like Rust's `as`
+                // `as i32` first: rustc types a bare literal from the cast
+                // target, and `(-24) as u8` is then a negated u8 (E0600)
+                return "    $target = ((" . $this->expr(1, $fn_index) . ") as i32 as u8) as i32;\n";
+            case 12:
+                // a generic function returning a tuple
+                return "    let g$n = twice(" . $this->expr(1, $fn_index) . ");\n    $target = (g$n.0 + g$n.1) % 10007;\n";
+            case 13:
+                // an early return
+                return "    if " . $this->cond($fn_index) . " {\n        return " . $this->expr(1, $fn_index) . ";\n    }\n";
+        }
         switch ($target === null ? 0 : mt_rand(0, 7)) {
             case 3:
                 // for loop over a range

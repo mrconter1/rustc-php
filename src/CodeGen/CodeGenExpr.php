@@ -63,6 +63,18 @@ trait CodeGenExpr {
 
         if ($expr instanceof CastNode) {
             $this->generateExpr($expr->expr);
+            // Integer casts truncate to the target width and then zero- or
+            // sign-extend, as Rust's `as` does (`-24 as u8` is 232). Values
+            // live in 64-bit registers, so 64-bit targets need nothing.
+            // (Casts were no-ops until 2026-09-28; found by tools/diff-fuzz.php.)
+            switch ($expr->target_type) {
+                case 'u8':  $this->asm->movzx_rax_al(); break;
+                case 'u16': $this->asm->movzx_rax_ax(); break;
+                case 'u32': $this->asm->mov_eax_eax(); break;
+                case 'i8':  $this->asm->movsx_rax_al(); break;
+                case 'i16': $this->asm->movsx_rax_ax(); break;
+                case 'i32': $this->asm->movsxd_rax_eax(); break;
+            }
             return;
         }
 

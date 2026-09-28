@@ -190,6 +190,31 @@ class X86 {
         $this->emit("\x48\x0F\xB6\xC0");
     }
 
+    // movzx rax, ax
+    public function movzx_rax_ax(): void {
+        $this->emit("\x48\x0F\xB7\xC0");
+    }
+
+    // mov eax, eax (zero-extends into rax)
+    public function mov_eax_eax(): void {
+        $this->emit("\x89\xC0");
+    }
+
+    // movsx rax, al
+    public function movsx_rax_al(): void {
+        $this->emit("\x48\x0F\xBE\xC0");
+    }
+
+    // movsx rax, ax
+    public function movsx_rax_ax(): void {
+        $this->emit("\x48\x0F\xBF\xC0");
+    }
+
+    // movsxd rax, eax
+    public function movsxd_rax_eax(): void {
+        $this->emit("\x48\x63\xC0");
+    }
+
     // movzx rax, byte [base + disp]
     public function movzx_rax_byte_at(int $base, int $disp): void {
         $rex = 0x48 | ($base >> 3);
