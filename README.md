@@ -141,7 +141,27 @@ The expected results in the test headers are only as good as our reading of Rust
 wsl bash tests/run-wsl.sh --oracle [-v] [pattern ...]
 ```
 
-It needs rustc 1.74.0 in WSL (`curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.74.0`). A DISAGREE fails the run; tests rustc rejects outright are listed as "not Rust", since they use something only this compiler accepts. Results are cached by content hash in `~/.cache/rustc-php-oracle`, so a rerun only compiles what changed (a cold run is about 30 seconds).
+It needs rustc 1.74.0 in WSL (`curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.74.0`). Results are cached by content hash in `~/.cache/rustc-php-oracle`, so a rerun only compiles what changed (a cold run is about 30 seconds).
+
+Two header markers keep the comparison honest:
+
+```rust
+// unsupported: Only 2-element tuple destructuring supported
+```
+Valid Rust this compiler cannot handle yet (in `fundamentals/unsupported/`). We must reject it with that message, and rustc must accept it.
+
+```rust
+// nonstandard: uses this compiler's own alloc crate
+```
+Deliberately not Rust. rustc must reject it.
+
+The run fails on any disagreement, and on any test rustc rejects that is not marked `nonstandard`.
+
+To run everything that guards against regressions (suite, `core` harness, rustc oracle) in one go:
+
+```
+wsl bash tests/run-wsl.sh --all
+```
 
 ## Progress towards compiling `core`
 

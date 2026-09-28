@@ -276,7 +276,7 @@ function runOne(string $file, string $cases_dir, string $tmp_binary): ?array {
 
     if (isset($header['error'])) {
         $result = runErrorTest($file, $header['error'], $tmp_binary);
-    } elseif (isset($header['exit']) || isset($header['stdout'])) {
+    } elseif (isset($header['exit']) || isset($header['stdout']) || !empty($header['expect_timeout'])) {
         $result = runTest($file, $header, $tmp_binary);
     } else {
         if (file_exists(dirname($file) . DIRECTORY_SEPARATOR . 'main.rs') && basename($file) !== 'main.rs') {

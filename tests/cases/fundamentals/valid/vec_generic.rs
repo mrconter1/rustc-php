@@ -1,4 +1,5 @@
 // exit: 0
+// nonstandard: uses this compiler's own alloc crate (std/alloc.rs), not Rust's
 // stdout: 42
 
 mod alloc;

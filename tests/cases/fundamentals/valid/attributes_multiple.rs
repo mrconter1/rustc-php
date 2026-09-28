@@ -1,6 +1,6 @@
 // exit: 0
 // stdout: 7
-#[derive(Debug)]
+#[inline]
 #[allow(dead_code)]
 fn foo() -> i32 {
     7

@@ -1,4 +1,4 @@
-// error: Cannot match on non-enum type
+// unsupported: Cannot match on non-enum type
 
 fn main() {
     let x = 5;

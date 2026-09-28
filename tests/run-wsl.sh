@@ -31,6 +31,23 @@ if [ "${1:-}" = "--core" ]; then
     exit $status
 fi
 
+# wsl bash tests/run-wsl.sh --all: everything that guards against regressions,
+# in one go: the suite, the core harness and the rustc oracle. Exit code 1 if
+# any of them fails; all three always run.
+if [ "${1:-}" = "--all" ]; then
+    sync
+    status=0
+    echo "== test suite"
+    (cd "$dest" && php tests/run.php | grep -vE '^PASS') || status=1
+    echo; echo "== core progress"
+    commit="$(git -C "$src" rev-parse --short HEAD 2>/dev/null || true)"
+    (cd "$dest" && RUSTC_PHP_COMMIT="$commit" php tools/core-progress.php | sed -n '1,7p;/REGRESS/,$p') \
+        || status=1
+    echo; echo "== rustc oracle"
+    (cd "$dest" && php tools/rustc-oracle.php) || status=1
+    exit $status
+fi
+
 # wsl bash tests/run-wsl.sh --oracle [-v] [pattern ...]: compare the suite
 # against real rustc (see tools/rustc-oracle.php).
 if [ "${1:-}" = "--oracle" ]; then

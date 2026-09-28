@@ -1,4 +1,5 @@
 // exit: 204
+// nonstandard: indexes a &str by position, which Rust does not allow
 
 fn main() {
     let s: &str = "hello";

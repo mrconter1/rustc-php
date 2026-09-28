@@ -6,7 +6,7 @@ struct Wrapper<T> {
     value: T,
 }
 
-impl<T> Wrapper<T> {
+impl<T: Copy> Wrapper<T> {
     fn new(v: T) -> Wrapper<T> {
         Wrapper { value: v }
     }

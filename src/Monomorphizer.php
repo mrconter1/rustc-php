@@ -263,8 +263,23 @@ class Monomorphizer {
         }
     }
 
+    private const PRIMITIVES = ['i32', 'bool', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'i8', 'i16', 'i64', 'i128', 'isize'];
+
     private function typeImplementsTrait(string $type, string $trait_name): bool {
         if (isset($this->trait_impls[$trait_name][$type])) return true;
+        // Built-in marker traits: primitives, shared references and raw
+        // pointers are Copy and Clone, String is Clone, every type here is
+        // Sized, and a struct or enum has what it derives.
+        if ($trait_name === 'Sized') return true;
+        if ($trait_name === 'Copy' || $trait_name === 'Clone') {
+            $is_ref = str_starts_with($type, '&') && !str_starts_with($type, '&mut ');
+            $is_ptr = str_starts_with($type, '*const ') || str_starts_with($type, '*mut ');
+            if (in_array($type, self::PRIMITIVES, true) || $is_ref || $is_ptr) return true;
+            if ($trait_name === 'Clone' && $type === 'String') return true;
+            foreach ([...$this->concrete_structs, ...$this->concrete_enums] as $def) {
+                if ($def->name === $type) return in_array($trait_name, $def->derives, true);
+            }
+        }
         foreach ($this->trait_impls[$trait_name] ?? [] as $key => $v) {
             if (str_starts_with($key, '__generic__')) {
                 $base = substr($key, strlen('__generic__'));

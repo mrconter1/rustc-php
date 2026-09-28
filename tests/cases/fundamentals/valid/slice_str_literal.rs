@@ -2,5 +2,5 @@
 
 fn main() {
     let s: &str = "hello";
-    exit(s.len());
+    exit(s.len() as i32);
 }

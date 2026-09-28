@@ -10,13 +10,17 @@
 //     its exit code and output must match the header
 //   - a test that expects `error:` must be rejected by rustc too
 //
+//   - a test marked `unsupported:` (valid Rust we cannot compile yet) must be
+//     accepted by rustc; one marked `nonstandard:` must be rejected by it
+//
 // Outcomes:
 //   agree         rustc behaves as the header says
 //   DISAGREE      rustc does something else; the header (and so our compiler,
-//                 which passes the suite) is wrong about Rust. Exit code 1.
-//   not Rust      rustc rejects a test that we expect to compile: the test
-//                 uses something that is not real Rust (e.g. our own `alloc`
-//                 crate). Reported, not a failure.
+//                 which passes the suite) is wrong about Rust
+//   not Rust      rustc rejects a test we expect to compile, and the test is
+//                 not marked nonstandard: fix it or mark it
+//   nonstandard   rustc rejects it, as the marker says (listed with -v)
+// Any DISAGREE or not Rust makes the exit code 1.
 //
 // The test sources get `#![allow(warnings)]` and, when they use them without
 // importing, `use std::process::exit;` / `use std::mem::size_of;`, since this
@@ -87,10 +91,26 @@ $elapsed = (hrtime(true) - $start) / 1e9;
 
 // ---- compare --------------------------------------------------------------
 
-$outcomes = ['agree' => [], 'DISAGREE' => [], 'not Rust' => []];
+$outcomes = ['agree' => [], 'DISAGREE' => [], 'not Rust' => [], 'nonstandard' => []];
 foreach ($tests as $name => $t) {
     $r = json_decode(file_get_contents("$cache_dir/{$t['key']}.json"), true);
     $h = $t['header'];
+    if (isset($h['unsupported'])) {
+        if ($r['compiled']) {
+            $outcomes['agree'][$name] = 'valid Rust, not supported here yet';
+        } else {
+            $outcomes['DISAGREE'][$name] = "marked unsupported, but rustc rejects it too: {$r['error']}";
+        }
+        continue;
+    }
+    if (isset($h['nonstandard'])) {
+        if ($r['compiled']) {
+            $outcomes['DISAGREE'][$name] = "marked nonstandard ({$h['nonstandard']}), but rustc accepts it";
+        } else {
+            $outcomes['nonstandard'][$name] = "{$h['nonstandard']} (rustc: {$r['error']})";
+        }
+        continue;
+    }
     if (isset($h['error'])) {
         if ($r['compiled']) {
             $outcomes['DISAGREE'][$name] = "we expect a compile error ({$h['error']}), rustc accepts it"
@@ -125,10 +145,12 @@ foreach (['DISAGREE', 'not Rust'] as $kind) {
     foreach ($outcomes[$kind] as $name => $why) echo "  $name\n      $why\n";
 }
 if ($verbose) {
-    echo "\nagree:\n";
-    foreach ($outcomes['agree'] as $name => $why) echo "  $name" . ($why ? "  ($why)" : '') . "\n";
+    foreach (['nonstandard', 'agree'] as $kind) {
+        echo "\n$kind:\n";
+        foreach ($outcomes[$kind] as $name => $why) echo "  $name" . ($why ? "  ($why)" : '') . "\n";
+    }
 }
-exit($outcomes['DISAGREE'] ? 1 : 0);
+exit($outcomes['DISAGREE'] || $outcomes['not Rust'] ? 1 : 0);
 
 // ---- helpers --------------------------------------------------------------
 
