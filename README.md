@@ -87,7 +87,9 @@ wsl ./main; echo $?
 - `pub` visibility on functions, structs, and fields
 - `use` paths for cross-module imports
 - Top-level `const` and `static` items
-- Attributes `#[...]` and `#![...]` (parsed and skipped)
+- Attributes `#[...]` and `#![...]`: `#[cfg(..)]` is evaluated when macros are expanded, `#[derive(Clone, Copy)]` decides copy semantics, the rest are skipped
+- `macro_rules!` macros (every fragment kind, repetitions, recursion, macros defined inside functions), expanded before compiling by the same expander that reproduces rustc's expansion of `core`
+- `unsafe` blocks and `unsafe fn`; dereferencing a raw pointer requires them
 
 **Output**
 - `println!("{}", expr)` — print a single value
