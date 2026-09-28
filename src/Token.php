@@ -28,6 +28,7 @@ class Token {
     const IN        = 'IN';
     const AS        = 'AS';
     const STATIC    = 'STATIC';
+    const UNSAFE    = 'UNSAFE';
     const HASH      = 'HASH';     // #
     const FAT_ARROW = 'FAT_ARROW'; // =>
 

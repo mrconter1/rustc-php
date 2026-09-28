@@ -141,9 +141,16 @@ class AstPrinter {
             case $s instanceof AssignNode:
                 return "{$s->name} = " . $this->expr($s->value) . ';';
             case $s instanceof CompoundAssignNode:
+                if ($s->target instanceof DerefNode && $s->target->in_unsafe) {
+                    return 'unsafe { *' . $this->expr($s->target->operand, self::PREC_UNARY)
+                         . " {$s->op}= " . $this->expr($s->value) . '; }';
+                }
                 return $this->expr($s->target) . " {$s->op}= " . $this->expr($s->value) . ';';
             case $s instanceof DerefAssignNode:
-                return '*' . $this->expr($s->operand, self::PREC_UNARY) . ' = ' . $this->expr($s->value) . ';';
+                // The parser inlines an `unsafe { }` statement into its block,
+                // so wrapping just this statement parses back the same.
+                $text = '*' . $this->expr($s->operand, self::PREC_UNARY) . ' = ' . $this->expr($s->value) . ';';
+                return $s->in_unsafe ? "unsafe { $text }" : $text;
             case $s instanceof FieldAssignNode:
                 return $this->postfixObject($s->object) . ".{$s->field_name} = " . $this->expr($s->value) . ';';
             case $s instanceof IndexAssignNode:
@@ -233,6 +240,7 @@ class AstPrinter {
             case $e instanceof UnaryOpNode:
                 return [$e->op . $this->unaryOperand($e->operand), self::PREC_UNARY];
             case $e instanceof DerefNode:
+                if ($e->in_unsafe) return ['unsafe { *' . $this->unaryOperand($e->operand) . ' }', self::PREC_PRIMARY];
                 return ['*' . $this->unaryOperand($e->operand), self::PREC_UNARY];
             case $e instanceof BorrowNode:
                 // `& &x` must not become `&&x`, which lexes as one token.

@@ -3,6 +3,6 @@
 fn main() {
     let i: i32 = 1;
     let p_imm: *const i32 = &i;
-    let v = *p_imm;
+    let v = unsafe { *p_imm };
     println!("{}", v);
 }

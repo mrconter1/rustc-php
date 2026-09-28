@@ -485,7 +485,9 @@ class BorrowNode {
 class DerefNode {
     public mixed $operand;
     public int   $line;
-    public function __construct(mixed $operand, int $line) {
+    public bool  $in_unsafe; // written inside `unsafe { }` or an `unsafe fn`
+    public function __construct(mixed $operand, int $line, bool $in_unsafe = false) {
+        $this->in_unsafe = $in_unsafe;
         $this->operand = $operand;
         $this->line    = $line;
     }
@@ -506,7 +508,9 @@ class DerefAssignNode {
     public mixed $operand;
     public mixed $value;
     public int   $line;
-    public function __construct(mixed $operand, mixed $value, int $line) {
+    public bool  $in_unsafe;
+    public function __construct(mixed $operand, mixed $value, int $line, bool $in_unsafe = false) {
+        $this->in_unsafe = $in_unsafe;
         $this->operand = $operand;
         $this->value   = $value;
         $this->line    = $line;

@@ -35,6 +35,7 @@ class Lexer {
         'in'       => Token::IN,
         'as'       => Token::AS,
         'static'   => Token::STATIC,
+        'unsafe'   => Token::UNSAFE,
     ];
 
     public function __construct(string $source) {

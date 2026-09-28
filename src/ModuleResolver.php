@@ -506,7 +506,7 @@ class ModuleResolver {
             return new DerefAssignNode(
                 $this->rewriteExpr($stmt->operand, $name_map, $prefix),
                 $this->rewriteExpr($stmt->value, $name_map, $prefix),
-                $stmt->line
+                $stmt->line, $stmt->in_unsafe
             );
         }
         if ($stmt instanceof IndexAssignNode) {
@@ -687,7 +687,7 @@ class ModuleResolver {
             return new BorrowNode($this->rewriteExpr($expr->operand, $name_map, $prefix), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExpr($expr->operand, $name_map, $prefix), $expr->line);
+            return new DerefNode($this->rewriteExpr($expr->operand, $name_map, $prefix), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof CastNode) {
             return new CastNode($this->rewriteExpr($expr->expr, $name_map, $prefix), $expr->target_type, $expr->line);

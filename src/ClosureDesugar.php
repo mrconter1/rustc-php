@@ -96,7 +96,7 @@ class ClosureDesugar {
             return new DerefAssignNode(
                 $this->rewriteExpr($stmt->operand, $scope, $closure_vars),
                 $this->rewriteExpr($stmt->value, $scope, $closure_vars),
-                $stmt->line
+                $stmt->line, $stmt->in_unsafe
             );
         }
 
@@ -259,7 +259,7 @@ class ClosureDesugar {
         }
 
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExpr($expr->operand, $scope, $closure_vars), $expr->line);
+            return new DerefNode($this->rewriteExpr($expr->operand, $scope, $closure_vars), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof CastNode) {
             return new CastNode($this->rewriteExpr($expr->expr, $scope, $closure_vars), $expr->target_type, $expr->line);
@@ -625,7 +625,7 @@ class ClosureDesugar {
             return new BorrowNode($this->rewriteClosureExpr($expr->operand, $captures, $lb), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteClosureExpr($expr->operand, $captures, $lb), $expr->line);
+            return new DerefNode($this->rewriteClosureExpr($expr->operand, $captures, $lb), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof CastNode) {
             return new CastNode($this->rewriteClosureExpr($expr->expr, $captures, $lb), $expr->target_type, $expr->line);

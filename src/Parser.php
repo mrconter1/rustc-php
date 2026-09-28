@@ -10,6 +10,9 @@ class Parser {
     private array $struct_names = [];
     private array $enum_names   = [];
     private array $last_type_bounds = [];
+    // > 0 while parsing inside `unsafe { }` or an `unsafe fn`; every `*` parsed
+    // there is marked, so the checker can require unsafe for raw pointers.
+    private int   $unsafe_depth = 0;
 
     public function __construct(array $tokens, array $extra_struct_names = [], array $extra_enum_names = []) {
         $this->tokens = $tokens;
@@ -108,7 +111,7 @@ class Parser {
             } elseif ($this->check(Token::STATIC)) {
                 $statics[] = $this->parseStaticItem();
             } else {
-                $functions[] = $this->parseFunction($is_pub);
+                $functions[] = $this->parseMaybeUnsafeFunction($is_pub);
             }
         }
         return new ProgramNode($functions, $structs, $impls, $enums, $mod_decls, $uses, $traits, $consts, $statics);
@@ -330,7 +333,7 @@ class Parser {
                 $fn_pub = true;
                 $this->pos++;
             }
-            $functions[] = $this->parseFunction($fn_pub);
+            $functions[] = $this->parseMaybeUnsafeFunction($fn_pub);
         }
         $this->expect(Token::RBRACE);
         return new ImplNode($struct_name, $functions, $line, $type_params, $trait_name, $type_bounds);
@@ -358,6 +361,18 @@ class Parser {
         }
         $this->expect(Token::RBRACE);
         return new StructDefNode($name, $fields, $line, $type_params, $is_pub);
+    }
+
+    // The body of an `unsafe fn` is an unsafe context, as in Rust 2021.
+    private function parseMaybeUnsafeFunction(bool $is_pub): FunctionNode {
+        if (!$this->check(Token::UNSAFE)) return $this->parseFunction($is_pub);
+        $this->pos++;
+        $this->unsafe_depth++;
+        try {
+            return $this->parseFunction($is_pub);
+        } finally {
+            $this->unsafe_depth--;
+        }
     }
 
     private function parseFunction(bool $is_pub = false): FunctionNode {
@@ -411,10 +426,27 @@ class Parser {
         $this->expect(Token::LBRACE);
         $stmts = [];
         while (!$this->check(Token::RBRACE) && !$this->check(Token::EOF)) {
+            // An `unsafe { ... }` statement has no node of its own: its
+            // statements join this block, with their derefs marked unsafe.
+            if ($this->check(Token::UNSAFE) && ($this->tokens[$this->pos + 1] ?? null)?->type === Token::LBRACE) {
+                $this->pos++;
+                array_push($stmts, ...$this->parseUnsafeBlock());
+                if ($this->check(Token::SEMICOLON)) $this->pos++;
+                continue;
+            }
             $stmts[] = $this->parseStatement();
         }
         $this->expect(Token::RBRACE);
         return $stmts;
+    }
+
+    private function parseUnsafeBlock(): array {
+        $this->unsafe_depth++;
+        try {
+            return $this->parseBlock();
+        } finally {
+            $this->unsafe_depth--;
+        }
     }
 
     private function parseStatement(): mixed {
@@ -506,7 +538,7 @@ class Parser {
             $this->pos++;
             $value = $this->parseExpr();
             $this->expect(Token::SEMICOLON);
-            return new DerefAssignNode($expr->operand, $value, $line);
+            return new DerefAssignNode($expr->operand, $value, $line, $expr->in_unsafe);
         }
 
         if ($expr instanceof FieldAccessNode && $this->check(Token::EQ)) {
@@ -839,7 +871,7 @@ class Parser {
             $line = $this->current()->line;
             $this->pos++;
             $operand = $this->parseUnary();
-            return new DerefNode($operand, $line);
+            return new DerefNode($operand, $line, $this->unsafe_depth > 0);
         }
         if ($this->check(Token::AMP)) {
             $tok = $this->current();
@@ -888,6 +920,24 @@ class Parser {
 
         if ($token->type === Token::MATCH) {
             return $this->parseMatch();
+        }
+
+        // `unsafe { expr }` as a value: only a single expression is supported.
+        if ($token->type === Token::UNSAFE) {
+            $this->pos++;
+            $body = $this->parseUnsafeBlock();
+            if (count($body) !== 1 || !($body[0] instanceof ReturnNode) || $body[0]->value === null) {
+                throw new RuntimeException("An unsafe block used as a value must hold a single expression at " . $token->location());
+            }
+            $expr = $body[0]->value;
+            while ($this->check(Token::LBRACKET)) {
+                $idx_line = $this->current()->line;
+                $this->pos++;
+                $idx = $this->parseExpr();
+                $this->expect(Token::RBRACKET);
+                $expr = new IndexNode($expr, $idx, $idx_line);
+            }
+            return $expr;
         }
 
         if ($token->type === Token::IDENT || $token->type === Token::SELF) {

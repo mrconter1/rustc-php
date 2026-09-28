@@ -738,7 +738,7 @@ class Monomorphizer {
             return new BorrowNode($this->rewriteExprForClosure($expr->operand, $param_name_to_call), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExprForClosure($expr->operand, $param_name_to_call), $expr->line);
+            return new DerefNode($this->rewriteExprForClosure($expr->operand, $param_name_to_call), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof FieldAccessNode) {
             return new FieldAccessNode($this->rewriteExprForClosure($expr->object, $param_name_to_call), $expr->field_name, $expr->line);
@@ -924,7 +924,7 @@ class Monomorphizer {
             return new DerefAssignNode(
                 $this->substituteExpr($stmt->operand, $map),
                 $this->substituteExpr($stmt->value, $map),
-                $stmt->line
+                $stmt->line, $stmt->in_unsafe
             );
         }
         if ($stmt instanceof IndexAssignNode) {
@@ -1051,7 +1051,7 @@ class Monomorphizer {
             return new BorrowNode($this->substituteExpr($expr->operand, $map), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->substituteExpr($expr->operand, $map), $expr->line);
+            return new DerefNode($this->substituteExpr($expr->operand, $map), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof FieldAccessNode) {
             return new FieldAccessNode($this->substituteExpr($expr->object, $map), $expr->field_name, $expr->line);
@@ -1162,7 +1162,7 @@ class Monomorphizer {
         if ($stmt instanceof DerefAssignNode) {
             return new DerefAssignNode(
                 $this->rewriteExpr($stmt->operand, null),
-                $this->rewriteExpr($stmt->value, null), $stmt->line
+                $this->rewriteExpr($stmt->value, null), $stmt->line, $stmt->in_unsafe
             );
         }
         if ($stmt instanceof IndexAssignNode) {
@@ -1348,7 +1348,7 @@ class Monomorphizer {
             return new BorrowNode($this->rewriteExpr($expr->operand, null), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExpr($expr->operand, null), $expr->line);
+            return new DerefNode($this->rewriteExpr($expr->operand, null), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof FieldAccessNode) {
             return new FieldAccessNode($this->rewriteExpr($expr->object, null), $expr->field_name, $expr->line);

@@ -3,6 +3,6 @@
 fn main() {
     let mut x: i32 = 5;
     let p: *const i32 = &mut x;
-    let v = *p;
+    let v = unsafe { *p };
     println!("{}", v);
 }

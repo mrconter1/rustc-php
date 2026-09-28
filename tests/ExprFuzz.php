@@ -25,6 +25,7 @@ class ExprFuzz {
             $expr = mt_rand(0, 9) === 0
                 ? new RangeNode($this->expr(3), $this->expr(3), 1)
                 : $this->expr(4);
+            $this->spreadUnsafe($expr, false);
             $program = new ProgramNode([
                 new FunctionNode('main', [], null, [new LetNode('x', null, $expr, false, 1)], 1),
             ]);
@@ -48,7 +49,7 @@ class ExprFuzz {
             0, 1, 2, 3 => new BinaryOpNode($this->expr($depth - 1), self::BINARY[mt_rand(0, count(self::BINARY) - 1)],
                                            $this->expr($depth - 1), 1),
             4 => new UnaryOpNode(mt_rand(0, 1) ? '-' : '!', $this->expr($depth - 1), 1),
-            5 => mt_rand(0, 1) ? new DerefNode($this->expr($depth - 1), 1)
+            5 => mt_rand(0, 1) ? new DerefNode($this->expr($depth - 1), 1, (bool)mt_rand(0, 1))
                                : new BorrowNode($this->expr($depth - 1), (bool)mt_rand(0, 1), 1),
             6 => new CastNode($this->expr($depth - 1), ['i32', 'u8', 'u64'][mt_rand(0, 2)], 1),
             7 => new IndexNode($this->indexable($depth - 1), $this->expr($depth - 1), 1),
@@ -67,6 +68,19 @@ class ExprFuzz {
             };
         }
         return $base;
+    }
+
+    // Everything inside `unsafe { }` is unsafe, so a deref nested in an unsafe
+    // deref must be marked too, or the tree is one the parser cannot produce.
+    private function spreadUnsafe(mixed $node, bool $inside): void {
+        if (!is_object($node)) return;
+        if ($node instanceof DerefNode) {
+            $node->in_unsafe = $node->in_unsafe || $inside;
+            $inside = $node->in_unsafe;
+        }
+        foreach (get_object_vars($node) as $value) {
+            foreach (is_array($value) ? $value : [$value] as $child) $this->spreadUnsafe($child, $inside);
+        }
     }
 
     // The parser takes `[...]` after a name, a postfix expression or a

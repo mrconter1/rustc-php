@@ -353,6 +353,9 @@ class OwnershipChecker {
                 );
             }
         }
+        if ($target instanceof DerefNode) {
+            $this->requireUnsafeForRawDeref($target->operand, $target->in_unsafe, $stmt);
+        }
         if ($target instanceof DerefNode && $target->operand instanceof IdentNode) {
             $name = $target->operand->name;
             if (!isset($this->vars[$name])) {
@@ -557,6 +560,7 @@ class OwnershipChecker {
         if ($stmt instanceof DerefAssignNode) {
             $this->checkExpr($stmt->value);
             $this->consume($stmt->value, 'a dereferenced place', $stmt->line);
+            $this->requireUnsafeForRawDeref($stmt->operand, $stmt->in_unsafe, $stmt);
             if ($stmt->operand instanceof IdentNode) {
                 $name = $stmt->operand->name;
                 if (!isset($this->vars[$name])) {
@@ -898,6 +902,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
 
         if ($expr instanceof DerefNode) {
             $this->checkExpr($expr->operand);
+            $this->requireUnsafeForRawDeref($expr->operand, $expr->in_unsafe, $expr);
             return;
         }
 
@@ -1044,6 +1049,17 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 }
             }
             return;
+        }
+    }
+
+    // rustc E0133: reading or writing through a raw pointer is only allowed
+    // inside `unsafe { }` or an `unsafe fn`.
+    private function requireUnsafeForRawDeref(mixed $operand, bool $in_unsafe, mixed $node): void {
+        if ($in_unsafe) return;
+        if ($this->isRawPointerType($this->objectType($operand))) {
+            throw new RuntimeException(
+                "Dereference of raw pointer requires an unsafe block or unsafe fn" . $this->loc($node)
+            );
         }
     }
 
