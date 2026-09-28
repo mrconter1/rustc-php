@@ -49,7 +49,14 @@ final class Backend {
         $a->syscall();
         while ($this->queue) {
             [$def, $args, $label] = array_shift($this->queue);
-            $this->fn($def, $args, $label);
+            try {
+                $this->fn($def, $args, $label);
+            } catch (RuntimeException $e) {
+                $inst = ($def->path() ?: $def->name) . ($args ? '<' . implode(', ', array_map(fn($t) => $t->display(), $args)) . '>' : '');
+                if (str_contains($e->getMessage(), ' (generating ')) throw $e;
+                $class = get_class($e);
+                throw new $class($e->getMessage() . " (generating `$inst`)");
+            }
         }
         $this->runtime();
         foreach ($this->strings as $bytes => $label) {

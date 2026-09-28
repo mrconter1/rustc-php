@@ -807,13 +807,20 @@ final class Lower {
         foreach ($this->closureBodies as $cb) {
             $this->body = $cb;
             $this->finishBody();
+            // the closure's signature is read later (FnOnce::Output): resolve it too
+            $id = $cb->def->id;
+            if (isset($this->closureSigs[$id])) {
+                $d = fn(Ty $t) => $this->inf->deep($this->normalizeDeep($this->inf->deep($t, true), $this->inf), true);
+                $this->closureSigs[$id] = ['params' => array_map($d, $this->closureSigs[$id]['params']), 'ret' => $d($this->closureSigs[$id]['ret'])];
+            }
         }
         $this->body = $main;
         $this->finishBody();
     }
 
     private function finishBody(): void {
-        $deep = fn(Ty $t) => $this->normalizeDeep($this->inf->deep($t, true), $this->inf);
+        // resolve, normalize projections, and resolve what normalizing bound
+        $deep = fn(Ty $t) => $this->inf->deep($this->normalizeDeep($this->inf->deep($t, true), $this->inf), true);
         foreach ($this->body->locals as $li => $l) {
             $l->ty = $deep($l->ty);
             if ($l->ty->hasInfer()) throw new RustError("type annotations needed" . ($l->name ? " for `{$l->name}`" : '') . " in `{$this->fn->name}` (_$li: `{$l->ty}`)");
@@ -2995,7 +3002,7 @@ final class Lower {
             $ty = $this->lowerTy($item->syn['type'], $this->envFor($item));
             $map = [];
             foreach ($this->ownParams($im) as $i => $prm) $map[$prm->owner . ':' . $prm->index] = $implArgs[$i];
-            return $this->normalizeDeep(Ty::subst($ty, $map), $inf);
+            return $this->normalizeDeep($inf->deep(Ty::subst($ty, $map)), $inf);
         }
         $default = $p->trait->assoc[$p->name] ?? null;
         if ($default !== null && $default->syn['type'] !== null) {
@@ -3232,6 +3239,9 @@ final class Lower {
             $ok = $inf->probe(function () use ($inf, $self, $t, $itArgs, $targs, $im, $implArgs, $map) {
                 if (!$inf->unify($self, $t)) return false;
                 foreach ($targs as $i => $a) if (isset($itArgs[$i]) && !$inf->unify($itArgs[$i], $a)) return false;
+                // parameters only the where clauses fix (`impl<B, I, F> Iterator
+                // for Map<I, F> where F: FnMut(I::Item) -> B`: B is F's output)
+                $this->inferFromParamBounds($this->ownParams($im), $implArgs, $map, $inf);
                 // the impl's own bounds (`impl<T: Show> Show for Wrap<T>`)
                 foreach ($this->ownParams($im) as $i => $p) {
                     foreach ($this->boundsOf($p) as [$btr, $bargs]) {
@@ -3269,33 +3279,47 @@ final class Lower {
     // bound on a fn item / closure / fn pointer unifies its signature with the
     // bound's argument tuple.
     private function inferFromBounds(Def $d, array $args): void {
-        $params = $this->allParams($d);
-        $map = null;
+        $this->inferFromParamBounds($this->allParams($d), $args, $this->argMap($d, $args), $this->inf);
+    }
+
+    // For parameters $params with arguments $args (substitution $map):
+    // unify what their bounds determine (Fn signatures, `Name = T`).
+    private function inferFromParamBounds(array $params, array $args, array $map, Infer $inf): void {
         foreach ($params as $i => $prm) {
             if ($prm->index === -1) continue;
             $bounds = $this->boundsOf($prm);
             if (!$bounds) continue;
-            $map ??= $this->argMap($d, $args);
-            $arg = $this->inf->shallow($args[$i]);
+            $arg = $inf->shallow($args[$i]);
             foreach ($bounds as $b) {
                 [$tr, $targs] = $b;
                 $eqs = $b[2] ?? [];
                 $targs = array_map(fn($a) => Ty::subst($a, $map), $targs);
                 $lang = $tr->syn['lang'] ?? null;
                 if (in_array($lang, ['fn', 'fn_mut', 'fn_once'], true) && isset($targs[0])) {
-                    $sig = $this->callableSig($arg);
+                    $sig = $this->callableSigIn($arg, $inf);
                     if ($sig !== null) {
-                        $this->inf->probe(fn() => $this->inf->unify($targs[0], Ty::tuple($sig[0])));
-                        if (isset($eqs['Output'])) $this->inf->probe(fn() => $this->inf->unify(Ty::subst($eqs['Output'], $map), $sig[1]));
+                        $inf->probe(fn() => $inf->unify($targs[0], Ty::tuple($sig[0])));
+                        if (isset($eqs['Output'])) $inf->probe(fn() => $inf->unify(Ty::subst($eqs['Output'], $map), $sig[1]));
                         continue;
                     }
                 }
                 if ($arg instanceof TyInfer) continue;
                 foreach ($eqs as $name => $ty) {
-                    $proj = $this->normalize(Ty::proj($tr, $arg, $targs, $name), $this->inf);
-                    if (!$proj instanceof TyProj) $this->inf->probe(fn() => $this->inf->unify(Ty::subst($ty, $map), $proj));
+                    $proj = $this->normalize(Ty::proj($tr, $arg, $targs, $name), $inf);
+                    if (!$proj instanceof TyProj) $inf->probe(fn() => $inf->unify(Ty::subst($ty, $map), $proj));
                 }
             }
+        }
+    }
+
+    private function callableSigIn(Ty $t, Infer $inf): ?array {
+        $saved = $this->inf ?? null;
+        if ($saved === $inf) return $this->callableSig($t);
+        $this->inf = $inf;
+        try {
+            return $this->callableSig($t);
+        } finally {
+            if ($saved !== null) $this->inf = $saved;
         }
     }
 
