@@ -61,6 +61,12 @@ if [ "${1:-}" = "--all" ]; then
     else
         echo "skipped (bash tools/fetch-minicore.sh)"
     fi
+    echo; echo "== programs against the real core, vs rustc"
+    if [ -f "$dest/corpus/rust-1.74.0/core/src/lib.rs" ]; then
+        (cd "$dest" && php tools/core-programs.php) || status=1
+    else
+        echo "skipped (bash tools/fetch-core.sh)"
+    fi
     echo; echo "== new pipeline (src/Middle) on the suite"
     (cd "$dest" && php tools/np-parity.php | head -n 1; php tools/np-parity.php >/dev/null) || status=1
     exit $status

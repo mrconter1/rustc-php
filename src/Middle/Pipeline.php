@@ -71,12 +71,7 @@ final class Pipeline {
         $preludeTokens = [];
         $core = getenv('RUSTC_PHP_CORE');
         if ($core && !self::hasInnerAttr($crate, $tokens, 'no_core')) {
-            $cx = new CrateExpander();
-            $cx->load($core);
-            $cx->expandAll();
-            $preludeTokens = [...$cx->expandedTokens(realpath($core)), new Token('EOF', null, 0, 0)];
-            $prelude = (new SynParser($preludeTokens))->parseFile();
-            self::annotate($prelude, $preludeTokens);
+            [$preludeTokens, $prelude] = self::loadCore($core);
         } elseif (!self::hasInnerAttr($crate, $tokens, 'no_core')) {
             $preludeTokens = (new Lexer(file_get_contents(__DIR__ . '/prelude.rs')))->tokenize();
             $prelude = (new SynParser($preludeTokens))->parseFile();
@@ -84,6 +79,52 @@ final class Pipeline {
         }
         $r = new Resolver($crate, $prelude, $collect);
         return [$r, new Lower($r, $tokens, $preludeTokens)];
+    }
+
+    // core, expanded and parsed: [tokens, syntax tree]. Cached on disk, keyed
+    // by the contents of core's sources and of the front end itself (the
+    // expansion takes ~15 s; loading the cache a fraction of that).
+    private static function loadCore(string $core): array {
+        $dir = dirname(realpath($core));
+        $h = hash_init('sha1');
+        $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(dirname($dir), FilesystemIterator::SKIP_DOTS));
+        $files = [];
+        foreach ($it as $f) if ($f->getExtension() === 'rs') $files[] = $f->getPathname() . ':' . $f->getSize() . ':' . $f->getMTime();
+        sort($files);
+        hash_update($h, implode("
+", $files));
+        foreach (['Lexer.php', 'Syntax/SynParser.php', 'Syntax/CrateExpander.php', 'Syntax/MacroRules.php', 'Middle/Pipeline.php'] as $src) {
+            hash_update($h, (string)filemtime(__DIR__ . '/../' . $src));
+        }
+        $cache = sys_get_temp_dir() . '/rustc-php-core-' . hash_final($h) . '.tokens';
+        // compact rows [type, value, line, column, suffix, raw, invisible]:
+        // unserializing 1.7M Token objects directly takes minutes
+        $tokens = null;
+        if (is_file($cache)) {
+            $rows = @unserialize(file_get_contents($cache), ['allowed_classes' => false]);
+            if (is_array($rows)) {
+                $tokens = [];
+                foreach ($rows as $r) {
+                    $t = new Token($r[0], $r[1], $r[2], $r[3]);
+                    $t->suffix = $r[4];
+                    $t->raw = $r[5];
+                    $t->invisible = $r[6];
+                    $tokens[] = $t;
+                }
+            }
+        }
+        if ($tokens === null) {
+            $cx = new CrateExpander();
+            $cx->load($core);
+            $cx->expandAll();
+            $tokens = [...$cx->expandedTokens(realpath($core)), new Token('EOF', null, 0, 0)];
+            $rows = array_map(fn(Token $t) => [$t->type, $t->value, $t->line, $t->column, $t->suffix, $t->raw, $t->invisible], $tokens);
+            @file_put_contents($cache . '.tmp', serialize($rows));
+            @rename($cache . '.tmp', $cache);
+        }
+        $tree = (new SynParser($tokens))->parseFile();
+        self::annotate($tree, $tokens);
+        return [$tokens, $tree];
     }
 
     // Replaces each `impl Trait` inside a parameter type by a new generic
