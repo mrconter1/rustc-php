@@ -17,6 +17,9 @@ final class Lower {
     private array $sigs = [];       // fn def id => signature
     private array $inherent = [];   // type head => [impl Def]
     private array $implSelf = [];   // impl def id => Ty (in the impl's own parameters)
+    private array $implTrait = [];  // trait impl def id => [trait Def, [Ty args]]
+    private array $traitImpls = []; // trait def id => [impl Def]
+    private array $traitsByMethod = []; // method name => [trait Def]
 
     // per body
     private Body $body;
@@ -31,20 +34,58 @@ final class Lower {
     private array $pendingChecks = [];
 
     public function __construct(private Resolver $r, private array $tokens, private array $preludeTokens) {
+        foreach ($r->all as $d) {
+            if ($d->kind !== 'trait') continue;
+            foreach ($d->assoc as $name => $a) if ($a->kind === 'fn') $this->traitsByMethod[$name][] = $d;
+        }
         foreach ($r->impls as $im) {
-            if ($im->syn['trait'] !== null) continue;
             $env = $this->envFor($im);
             $self = $this->lowerTy($im->syn['self'], $env);
             $this->implSelf[$im->id] = $self;
-            $this->inherent[$this->headKey($self)][] = $im;
+            if ($im->syn['trait'] === null) {
+                $this->inherent[$this->headKey($self)][] = $im;
+                continue;
+            }
+            $tr = $this->traitRef($im->syn['trait']['path'] ?? null, $env, $im->syn);
+            if ($tr === null) continue; // a std trait the prelude does not have yet
+            $this->implTrait[$im->id] = $tr;
+            $this->traitImpls[$tr[0]->id][] = $im;
         }
+        foreach ($this->implTrait as $implId => [$trait]) {
+            $im = $r->all[$implId];
+            foreach ($trait->assoc as $name => $item) {
+                if ($item->kind === 'fn' && $item->syn['body'] === null && !isset($im->assoc[$name])) {
+                    throw $this->err("not all trait items implemented, missing: `$name` in the impl of `{$trait->name}` for `{$this->implSelf[$implId]}`", $im->syn);
+                }
+            }
+            foreach ($im->assoc as $name => $item) {
+                if (!isset($trait->assoc[$name])) throw $this->err("method `$name` is not a member of trait `{$trait->name}`", $im->syn);
+            }
+        }
+    }
+
+    // A trait path (`Greet`, `Into<u8>`) to [trait Def, [Ty args]], or null
+    // when it names nothing this compiler knows.
+    private function traitRef(?array $path, array $env, ?array $node): ?array {
+        if ($path === null || $path['k'] !== 'Path') return null;
+        $names = array_map(fn($s) => $s['name'], $path['segs']);
+        $res = $this->r->resolvePath($names, 'types', $env['scope'] ?? $this->scopeDef ?? $this->r->root);
+        if ($res === null || $res[1] || $res[0]->kind !== 'trait') return null;
+        $args = [];
+        foreach (end($path['segs'])['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $args[] = $this->lowerTy($a['type'], $env);
+        return [$res[0], $args];
+    }
+
+    // `Self` inside a trait: a generic parameter of the trait.
+    private function selfParam(Def $trait): TyParam {
+        return Ty::param('Self', -1, $trait->id);
     }
 
     // ---- entry -----------------------------------------------------------------------
 
     public function lowerAll(): void {
         foreach ($this->r->all as $d) {
-            if ($d->kind === 'fn' && $d->syn['body'] !== null && $d->parent?->kind !== 'trait') {
+            if ($d->kind === 'fn' && $d->syn['body'] !== null) {
                 $this->bodies[$d->id] = $this->lowerFn($d);
                 (new MoveCheck($this->bodies[$d->id], $d->name))->check();
             }
@@ -85,6 +126,7 @@ final class Lower {
         $env = ['params' => $params, 'self' => null, 'infer' => null, 'scope' => $d->scope()];
         foreach ($chain as $x) {
             if ($x->kind === 'impl') $env['self'] = $this->implSelf[$x->id] ?? $this->lowerTy($x->syn['self'], $env);
+            if ($x->kind === 'trait') $env['self'] = $this->selfParam($x);
         }
         return $env;
     }
@@ -103,6 +145,7 @@ final class Lower {
     private function allParams(Def $d): array {
         $out = [];
         if ($d->parent?->kind === 'impl') $out = $this->ownParams($d->parent);
+        if ($d->parent?->kind === 'trait') $out = [$this->selfParam($d->parent), ...$this->ownParams($d->parent)];
         return [...$out, ...$this->ownParams($d)];
     }
 
@@ -768,12 +811,24 @@ final class Lower {
         if ($names[0] === 'Self' && $this->env['self'] !== null && count($names) > 1) {
             if (count($names) === 2) return $this->assocValue($this->env['self'], $segs[1], $node);
         }
+        if (count($names) === 2 && isset($this->env['params'][$names[0]]) && $this->lookupLocal($names[0]) === null) {
+            return $this->assocValue($this->env['params'][$names[0]], $segs[1], $node);
+        }
         $res = $this->r->resolvePath($names, 'values', $this->scopeDef);
         if ($res === null) {
             // a primitive type's associated item (`i32::max`)
             throw $this->err('cannot find value `' . implode('::', $names) . '` in this scope', $node);
         }
         [$d, $rest] = $res;
+        if ($rest && $d->kind === 'trait' && count($rest) === 1 && isset($d->assoc[$rest[0]])) {
+            // `Trait::method`: Self is whatever the arguments say
+            $item = $d->assoc[$rest[0]];
+            $targs = [];
+            foreach ($segs[count($segs) - 2]['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $targs[] = $this->lowerTy($a['type'], $this->env);
+            $targs = $this->fillArgs($this->ownParams($d), $targs, $node);
+            $fnArgs = $this->fillArgs($this->ownParams($item), [], $node);
+            return [$item, [$this->inf->fresh(), ...$targs, ...$fnArgs], null];
+        }
         if ($rest) {
             if (count($rest) !== 1 || !in_array($d->kind, ['struct', 'enum', 'union', 'type'], true)) {
                 throw $this->err('cannot find `' . implode('::', $names) . '`', $node);
@@ -825,6 +880,14 @@ final class Lower {
             foreach ($seg['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
             $fnArgs = $this->fillArgs($this->ownParams($item), $fnArgs, $node);
             return [$item, [...$implArgs, ...$fnArgs], $self];
+        }
+        $found = $this->findMethod($ty, $name);
+        if ($found !== null) {
+            [$item, $prefix, $self] = $found;
+            $fnArgs = [];
+            foreach ($seg['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
+            $fnArgs = $this->fillArgs($this->ownParams($item), $fnArgs, $node);
+            return [$item, [...$prefix, ...$fnArgs], $self];
         }
         throw $this->err("no function or associated item named `$name` found for `" . $this->inf->deep($ty) . "`", $node);
     }
@@ -1688,7 +1751,12 @@ final class Lower {
         }
         $dest = $this->temp($ret);
         $next = $this->body->newBlock();
-        $callee = $this->isIntrinsic($d) ? ['intrinsic', $d->name, $args] : ['fn', $d, $args];
+        $this->checkBounds($d, $args, $e);
+        $callee = match (true) {
+            $this->isIntrinsic($d) => ['intrinsic', $d->name, $args],
+            $d->parent?->kind === 'trait' => ['method', $d, $args],
+            default => ['fn', $d, $args],
+        };
         $this->term(['call', $callee, $ops, $dest, $next]);
         $this->bb = $next;
         if ($this->inf->shallow($ret) instanceof TyNever) {
@@ -1763,7 +1831,10 @@ final class Lower {
         }
     }
 
-    // A method on the type in an inherent impl: [fn Def, impl args, impl self type].
+    // A method (or associated fn) `name` for type $t: [fn Def, the generic
+    // arguments before the fn's own ones, the Self type it takes]. Inherent
+    // impls first, then trait impls (or a trait's default method), and for a
+    // type parameter the traits it is bounded by.
     private function findMethod(Ty $t, string $name): ?array {
         foreach ($this->inherent[$this->headKey($t)] ?? [] as $im) {
             $fn = $im->assoc[$name] ?? null;
@@ -1772,7 +1843,141 @@ final class Lower {
             $self = $this->instImplSelf($im, $implArgs);
             if ($this->inf->probe(fn() => $this->inf->unify($self, $t))) return [$fn, $implArgs, $self];
         }
+        if ($t instanceof TyParam) {
+            foreach ($this->boundsOf($t) as [$tr, $targs]) {
+                $fn = $tr->assoc[$name] ?? null;
+                if ($fn !== null && $fn->kind === 'fn') return [$fn, [$t, ...$targs], $t];
+            }
+            return null;
+        }
+        foreach ($this->traitsByMethod[$name] ?? [] as $tr) {
+            $targs = array_map(fn() => $this->inf->fresh(), $this->ownParams($tr));
+            $sel = $this->selectImpl($tr, $t, $targs, $this->inf);
+            if ($sel === null) continue;
+            [$im, $implArgs] = $sel;
+            if (isset($im->assoc[$name])) return [$im->assoc[$name], $implArgs, $this->instImplSelf($im, $implArgs)];
+            return [$tr->assoc[$name], [$t, ...$targs], $t];
+        }
         return null;
+    }
+
+    // ---- traits --------------------------------------------------------------------------------------
+
+    private array $boundsCache = [];
+
+    // The traits a type parameter is bounded by, supertraits included:
+    // [[trait Def, [Ty args]], ...].
+    public function boundsOf(TyParam $p): array {
+        if (isset($this->boundsCache[$p->key])) return $this->boundsCache[$p->key];
+        $owner = $this->r->all[$p->owner];
+        $out = [];
+        if ($p->index === -1) {
+            $out[] = [$owner, $this->ownParams($owner)];
+        } else {
+            $env = $this->envFor($owner);
+            $g = $owner->syn['generics'][$p->index] ?? null;
+            foreach ($g['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $tr = $this->traitRef($b['path'], $env, $owner->syn);
+                if ($tr !== null) $out[] = $tr;
+            }
+            foreach ($owner->syn['where'] ?? [] as $w) {
+                if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) !== 1
+                    || $w['type']['path']['segs'][0]['name'] !== $p->name) continue;
+                foreach ($w['bounds'] as $b) {
+                    if ($b['k'] !== 'TraitBound') continue;
+                    $tr = $this->traitRef($b['path'], $env, $owner->syn);
+                    if ($tr !== null) $out[] = $tr;
+                }
+            }
+        }
+        // supertraits (`trait B: A`)
+        for ($i = 0; $i < count($out); $i++) {
+            $tr = $out[$i][0];
+            $tenv = $this->envFor($tr);
+            foreach ($tr->syn['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound') continue;
+                $sup = $this->traitRef($b['path'], $tenv, $tr->syn);
+                if ($sup !== null && !in_array($sup[0], array_column($out, 0), true)) $out[] = $sup;
+            }
+        }
+        return $this->boundsCache[$p->key] = $out;
+    }
+
+    // Does $t implement $trait<$targs>? Unknown types are given the benefit of
+    // the doubt (checked again once inferred).
+    public function implements(Ty $t, Def $trait, array $targs, Infer $inf): bool {
+        $t = $inf->shallow($t);
+        if ($t instanceof TyInfer) return true;
+        if ($t instanceof TyParam) {
+            foreach ($this->boundsOf($t) as [$tr]) if ($tr === $trait) return true;
+            return false;
+        }
+        return $this->selectImpl($trait, $t, $targs, $inf) !== null;
+    }
+
+    // The impl of $trait<$targs> for $t: [impl Def, impl args], binding the
+    // impl's parameters (and any inference variables in $t / $targs).
+    public function selectImpl(Def $trait, Ty $t, array $targs, Infer $inf): ?array {
+        foreach ($this->traitImpls[$trait->id] ?? [] as $im) {
+            $implArgs = array_map(fn() => $inf->fresh(), $this->ownParams($im));
+            $map = [];
+            foreach ($this->ownParams($im) as $i => $p) $map[$p->owner . ':' . $p->index] = $implArgs[$i];
+            $self = Ty::subst($this->implSelf[$im->id], $map);
+            $itArgs = array_map(fn($a) => Ty::subst($a, $map), $this->implTrait[$im->id][1]);
+            $ok = $inf->probe(function () use ($inf, $self, $t, $itArgs, $targs, $im, $implArgs, $map) {
+                if (!$inf->unify($self, $t)) return false;
+                foreach ($targs as $i => $a) if (isset($itArgs[$i]) && !$inf->unify($itArgs[$i], $a)) return false;
+                // the impl's own bounds (`impl<T: Show> Show for Wrap<T>`)
+                foreach ($this->ownParams($im) as $i => $p) {
+                    foreach ($this->boundsOf($p) as [$btr, $bargs]) {
+                        $bargs = array_map(fn($a) => Ty::subst($a, $map), $bargs);
+                        if (!$this->implements($implArgs[$i], $btr, $bargs, $inf)) return false;
+                    }
+                }
+                return true;
+            });
+            if ($ok) return [$im, $implArgs];
+        }
+        return null;
+    }
+
+    // At code generation: the function a trait method call on concrete types
+    // runs, [Def, generic args].
+    public function resolveTraitCall(Def $fn, array $args): array {
+        $trait = $fn->parent;
+        $n = count($this->ownParams($trait));
+        $self = $args[0];
+        $targs = array_slice($args, 1, $n);
+        $fnArgs = array_slice($args, 1 + $n);
+        $inf = new Infer();
+        $sel = $this->selectImpl($trait, $self, $targs, $inf);
+        if ($sel === null) throw new RustError("the trait bound `$self: {$trait->name}` is not satisfied");
+        [$im, $implArgs] = $sel;
+        $implArgs = array_map(fn($a) => $inf->deep($a), $implArgs);
+        if (isset($im->assoc[$fn->name])) return [$im->assoc[$fn->name], [...$implArgs, ...$fnArgs]];
+        return [$fn, $args];
+    }
+
+    // After a call to a generic function: its arguments must satisfy the
+    // bounds of its parameters (checked once the body's types are known).
+    private function checkBounds(Def $d, array $args, array $node): void {
+        $params = $this->allParams($d);
+        $checks = [];
+        foreach ($params as $i => $p) {
+            if ($p->index === -1) continue;
+            foreach ($this->boundsOf($p) as [$tr, $targs]) $checks[] = [$args[$i], $tr, $targs];
+        }
+        if (!$checks) return;
+        $map = $this->argMap($d, $args);
+        $this->pendingChecks[] = function () use ($checks, $map, $node) {
+            foreach ($checks as [$t, $tr, $targs]) {
+                $targs = array_map(fn($a) => Ty::subst($a, $map), $targs);
+                if (!$this->implements($t, $tr, $targs, $this->inf)) {
+                    throw $this->err('the trait bound `' . $this->inf->deep($t, true) . ": {$tr->name}` is not satisfied", $node);
+                }
+            }
+        };
     }
 
     // ---- macros ---------------------------------------------------------------------------------------

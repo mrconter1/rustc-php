@@ -661,8 +661,11 @@ final class Backend {
         } else {
             $this->addr($dest);
             $a->push(Asm::RAX);
-            $label = $this->instance($callee[1], array_map(fn($t) => $this->ty($t), $callee[2]));
-            $a->call($label);
+            $def = $callee[1];
+            $args = array_map(fn($t) => $this->ty($t), $callee[2]);
+            // a trait method: the impl for these concrete types (or the default)
+            if ($callee[0] === 'method') [$def, $args] = $this->lower->resolveTraitCall($def, $args);
+            $a->call($this->instance($def, $args));
         }
         $a->addImm(Asm::RSP, $total + $pad + 8);
     }
