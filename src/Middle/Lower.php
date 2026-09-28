@@ -1853,11 +1853,6 @@ final class Lower {
             if ($a[0] === 'const') $this->inf->unify($from, $toS);
         }
         $from = $this->inf->shallow($this->opTy($a));
-        // `r as *const _`: the pointee is the reference's (or pointer's) target
-        if ($toS instanceof TyPtr && ($from instanceof TyRef || $from instanceof TyPtr)) {
-            $ti = $this->inf->shallow($toS->inner);
-            if ($ti instanceof TyInfer) $this->inf->unify($ti, $from->inner);
-        }
         $ok = match (true) {
             $toS instanceof TyInt => $from instanceof TyInt || $from instanceof TyBool || $from instanceof TyChar
                 || ($from instanceof TyInfer && $from->int) || $from instanceof TyPtr
