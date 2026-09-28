@@ -1,0 +1,916 @@
+<?php
+
+require_once __DIR__ . '/Mir.php';
+require_once __DIR__ . '/Asm.php';
+require_once __DIR__ . '/Lower.php';
+
+// Size, alignment and field offsets of a type.
+final class Layout {
+    public array $fields = [];    // field index => offset (structs, tuples, closures)
+    public array $variants = [];  // enums: variant index => [field index => offset]
+    public bool $enum = false;
+
+    public function __construct(public int $size, public int $align) {}
+}
+
+// MIR to x86-64. Deliberately simple: every local lives in a stack slot,
+// scalars pass through RAX, aggregates are copied with `rep movsb`.
+//
+// Calling convention (internal): the caller pushes the arguments (each
+// rounded up to 8 bytes, first argument lowest) and then a pointer to the
+// return slot; the callee copies its result there.
+final class Backend {
+    private Asm $a;
+    private array $layouts = [];
+    private array $instances = [];  // key => [Def, args, label]
+    private array $queue = [];
+    private array $strings = [];    // bytes => label
+    private array $rt = [];         // runtime routine name => label
+
+    // per function
+    private Body $body;
+    private array $map = [];        // generic substitution "owner:index" => Ty
+    private array $slots = [];      // local id => rbp offset
+    private array $bbLabels = [];
+
+    public function __construct(private Lower $lower) {
+        $this->a = new Asm();
+    }
+
+    public function compile(Def $main, int $base): string {
+        $a = $this->a;
+        // _start: call main, exit(0)
+        $mainLabel = $this->instance($main, []);
+        $a->subImm(Asm::RSP, 8);
+        $a->push(Asm::RSP);
+        $a->call($mainLabel);
+        $a->movImm(Asm::RDI, 0);
+        $a->movImm(Asm::RAX, 60);
+        $a->syscall();
+        while ($this->queue) {
+            [$def, $args, $label] = array_shift($this->queue);
+            $this->fn($def, $args, $label);
+        }
+        $this->runtime();
+        foreach ($this->strings as $bytes => $label) {
+            $a->bind($label);
+            $a->data((string)$bytes);
+        }
+        return $a->finish($base);
+    }
+
+    // The label of a function instance, queued for code generation.
+    private function instance(Def $d, array $args): int {
+        $key = $d->id . '<' . implode(',', array_map(fn($t) => $t->key, $args)) . '>';
+        if (!isset($this->instances[$key])) {
+            $label = $this->a->label();
+            $this->instances[$key] = $label;
+            $this->queue[] = [$d, $args, $label];
+        }
+        return $this->instances[$key];
+    }
+
+    private function str(string $bytes): int {
+        return $this->strings[$bytes] ??= $this->a->label();
+    }
+
+    private function ice(string $msg): RuntimeException {
+        return new RuntimeException("Internal compiler error: $msg");
+    }
+
+    // ---- layout ---------------------------------------------------------------------------
+
+    private function ty(Ty $t): Ty {
+        return Ty::subst($t, $this->map);
+    }
+
+    public function layout(Ty $t): Layout {
+        if (isset($this->layouts[$t->key])) return $this->layouts[$t->key];
+        $l = match (true) {
+            $t instanceof TyInt => $t->bits > 64 ? throw new RustError("`{$t->name}` is not supported by the new pipeline yet") : new Layout(intdiv($t->bits, 8), intdiv($t->bits, 8)),
+            $t instanceof TyBool => new Layout(1, 1),
+            $t instanceof TyChar => new Layout(4, 4),
+            $t instanceof TyNever, $t instanceof TyFnDef => new Layout(0, 1),
+            $t instanceof TyRef, $t instanceof TyPtr => $this->isUnsized($t->inner) ? new Layout(16, 8) : new Layout(8, 8),
+            $t instanceof TyFnPtr => new Layout(8, 8),
+            $t instanceof TyTuple => $this->structLayout($t->elems),
+            $t instanceof TyArray => ($el = $this->layout($t->elem)) ? new Layout($el->size * $t->len, $el->align) : null,
+            $t instanceof TyAdt => $this->adtLayout($t),
+            default => throw $this->ice("no layout for `$t`"),
+        };
+        return $this->layouts[$t->key] = $l;
+    }
+
+    private function isUnsized(Ty $t): bool {
+        return $t instanceof TyStr || $t instanceof TySlice;
+    }
+
+    private function structLayout(array $tys): Layout {
+        $off = 0;
+        $align = 1;
+        $fields = [];
+        foreach ($tys as $i => $ft) {
+            $fl = $this->layout($ft);
+            $off = self::alignUp($off, $fl->align);
+            $fields[$i] = $off;
+            $off += $fl->size;
+            $align = max($align, $fl->align);
+        }
+        $l = new Layout(self::alignUp($off, $align), $align);
+        $l->fields = $fields;
+        return $l;
+    }
+
+    // Enums: a 4-byte tag (the variant index) at offset 0, then the variant's
+    // fields laid out after it.
+    private function adtLayout(TyAdt $t): Layout {
+        $d = $t->def;
+        if ($d->kind !== 'enum') {
+            return $this->structLayout(array_map(fn($f) => $this->lower->fieldTy($d, $f, $t->args), $d->fields));
+        }
+        $size = 4;
+        $align = 4;
+        $variants = [];
+        foreach ($d->variants as $v) {
+            $off = 4;
+            $fields = [];
+            foreach ($v->fields as $i => $f) {
+                $fl = $this->layout($this->lower->fieldTy($d, $f, $t->args));
+                $off = self::alignUp($off, $fl->align);
+                $fields[$i] = $off;
+                $off += $fl->size;
+                $align = max($align, $fl->align);
+            }
+            $variants[$v->index] = $fields;
+            $size = max($size, $off);
+        }
+        $l = new Layout(self::alignUp($size, $align), $align);
+        $l->variants = $variants;
+        $l->enum = true;
+        return $l;
+    }
+
+    private static function alignUp(int $n, int $a): int {
+        return $a <= 1 ? $n : intdiv($n + $a - 1, $a) * $a;
+    }
+
+    // Held in a register: integers, bool, char, thin pointers.
+    private function isScalar(Ty $t): bool {
+        return $t instanceof TyInt || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyFnPtr
+            || (($t instanceof TyRef || $t instanceof TyPtr) && !$this->isUnsized($t->inner));
+    }
+
+    private function signed(Ty $t): bool {
+        return $t instanceof TyInt && $t->signed;
+    }
+
+    // ---- functions -----------------------------------------------------------------------------
+
+    private function fn(Def $def, array $args, int $label): void {
+        $a = $this->a;
+        $body = $this->lower->bodies[$def->id] ?? throw $this->ice("no body for `{$def->name}`");
+        $this->body = $body;
+        $this->map = [];
+        foreach ($body->generics as $i => $p) $this->map[$p->owner . ':' . $p->index] = $args[$i];
+        // slots: arguments above the frame, the rest below
+        $this->slots = [];
+        $argOff = 24;
+        for ($i = 1; $i <= $body->argCount; $i++) {
+            $this->slots[$i] = $argOff;
+            $argOff += self::alignUp($this->layout($this->ty($body->locals[$i]->ty))->size, 8);
+        }
+        $frame = 0;
+        foreach ($body->locals as $i => $l) {
+            if (isset($this->slots[$i])) continue;
+            $lay = $this->layout($this->ty($l->ty));
+            $frame = self::alignUp($frame + $lay->size, max(8, $lay->align));
+            $this->slots[$i] = -$frame;
+        }
+        $frame = self::alignUp($frame, 16);
+        $a->bind($label);
+        $a->push(Asm::RBP);
+        $a->movRR(Asm::RBP, Asm::RSP);
+        $a->subImm(Asm::RSP, $frame);
+        $this->bbLabels = [];
+        foreach ($body->blocks as $i => $_) $this->bbLabels[$i] = $a->label();
+        foreach ($body->blocks as $i => $bb) {
+            $a->bind($this->bbLabels[$i]);
+            foreach ($bb->stmts as $s) $this->stmt($s);
+            $this->terminator($bb->term);
+        }
+    }
+
+    private function placeTy(Place $p): Ty {
+        return $this->ty($this->body->placeTy($p));
+    }
+
+    // The address of a place into RAX (uses RCX).
+    private function addr(Place $p): void {
+        $a = $this->a;
+        $a->lea(Asm::RAX, Asm::RBP, $this->slots[$p->local]);
+        $ty = $this->ty($this->body->locals[$p->local]->ty);
+        $variant = null;
+        foreach ($p->proj as [$kind, $arg, $rty]) {
+            switch ($kind) {
+                case 'deref':
+                    $a->load(Asm::RAX, Asm::RAX, 0); // a fat pointer's data pointer is its first word
+                    break;
+                case 'field':
+                    $lay = $this->layout($ty);
+                    $off = $variant !== null ? $lay->variants[$variant][$arg] : $lay->fields[$arg];
+                    $a->addImm(Asm::RAX, $off);
+                    $variant = null;
+                    break;
+                case 'downcast':
+                    $variant = $arg;
+                    break;
+                case 'index':
+                    $elem = $this->layout($this->ty($rty));
+                    $a->load(Asm::RCX, Asm::RBP, $this->slots[$arg]);
+                    $a->imulImm(Asm::RCX, Asm::RCX, $elem->size);
+                    $a->add(Asm::RAX, Asm::RCX);
+                    break;
+            }
+            if ($kind !== 'downcast') $ty = $this->ty($rty);
+        }
+    }
+
+    // Loads a scalar operand into $reg (RAX by default; uses RAX, RCX).
+    private function load(array $op, int $reg = Asm::RAX): void {
+        $a = $this->a;
+        if ($op[0] === 'const') {
+            $t = $this->ty($op[1]);
+            $v = $op[2];
+            if ($t instanceof TyRef && $t->inner instanceof TyStr) throw $this->ice('a &str constant loaded as a scalar');
+            $a->movImm($reg, is_bool($v) ? (int)$v : (int)$v);
+            return;
+        }
+        $t = $this->placeTy($op[1]);
+        $lay = $this->layout($t);
+        if ($lay->size === 0) { $a->movImm($reg, 0); return; }
+        $this->addr($op[1]);
+        $a->load($reg, Asm::RAX, 0, $lay->size, $this->signed($t));
+    }
+
+    // Copies operand $op of type $t to the address stored at [rsp].
+    private function copyTo(array $op, Ty $t): void {
+        $a = $this->a;
+        $lay = $this->layout($t);
+        if ($lay->size === 0) return;
+        if ($op[0] === 'const') {
+            if ($t instanceof TyRef && $t->inner instanceof TyStr) {
+                $a->movLabel(Asm::RAX, $this->str($op[2]));
+                $a->load(Asm::RDI, Asm::RSP, 0);
+                $a->store(Asm::RDI, 0, Asm::RAX);
+                $a->movImm(Asm::RAX, strlen($op[2]));
+                $a->store(Asm::RDI, 8, Asm::RAX);
+                return;
+            }
+            if (is_array($op[2])) throw new RustError('A constructor used as a function value is not supported yet');
+            $this->load($op);
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX, $lay->size);
+            return;
+        }
+        if ($this->isScalar($t)) {
+            $this->load($op);
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX, $lay->size);
+            return;
+        }
+        $this->addr($op[1]);
+        $a->movRR(Asm::RSI, Asm::RAX);
+        $a->load(Asm::RDI, Asm::RSP, 0);
+        $a->movImm(Asm::RCX, $lay->size);
+        $a->repMovsb();
+    }
+
+    // ---- statements ------------------------------------------------------------------------------
+
+    private function stmt(array $s): void {
+        $a = $this->a;
+        if ($s[0] === 'setdiscr') throw $this->ice('setdiscr');
+        [, $place, $rv] = $s;
+        $t = $this->placeTy($place);
+        $lay = $this->layout($t);
+        $this->addr($place);
+        $a->push(Asm::RAX);
+        $a->push(Asm::RAX); // keeps rsp 16-aligned; [rsp] is the destination
+        switch ($rv[0]) {
+            case 'use':
+                $this->copyTo($rv[1], $t);
+                break;
+            case 'agg':
+                $this->aggregate($rv[1], $rv[2], $t);
+                break;
+            case 'ref':
+            case 'addr':
+                $this->addr($rv[2]);
+                $inner = $this->placeTy($rv[2]);
+                $a->load(Asm::RDI, Asm::RSP, 0);
+                $a->store(Asm::RDI, 0, Asm::RAX);
+                if ($this->isUnsized($inner)) {
+                    // &*fat: carry the length along from the pointer the place came through
+                    $this->fatLen($rv[2]);
+                    $a->load(Asm::RDI, Asm::RSP, 0);
+                    $a->store(Asm::RDI, 8, Asm::RAX);
+                }
+                break;
+            case 'len':
+                $this->len($rv[1]);
+                $a->load(Asm::RDI, Asm::RSP, 0);
+                $a->store(Asm::RDI, 0, Asm::RAX, $lay->size);
+                break;
+            case 'cast':
+                $this->castTo($rv[1], $t);
+                break;
+            default:
+                $this->scalarRvalue($rv, $t);
+                $a->load(Asm::RDI, Asm::RSP, 0);
+                $a->store(Asm::RDI, 0, Asm::RAX, $lay->size);
+        }
+        $a->addImm(Asm::RSP, 16);
+    }
+
+    // The length of an unsized place reached through a fat pointer, into RAX.
+    private function fatLen(Place $p): void {
+        $last = count($p->proj) - 1;
+        if ($last < 0 || $p->proj[$last][0] !== 'deref') throw $this->ice('unsized place not behind a pointer');
+        $this->addr(new Place($p->local, array_slice($p->proj, 0, $last)));
+        $this->a->load(Asm::RAX, Asm::RAX, 8);
+    }
+
+    private function len(Place $p): void {
+        $t = $this->placeTy($p);
+        if ($t instanceof TyArray) { $this->a->movImm(Asm::RAX, $t->len); return; }
+        $this->fatLen($p);
+    }
+
+    private function aggregate(array $kind, array $ops, Ty $t): void {
+        $a = $this->a;
+        $lay = $this->layout($t);
+        switch ($kind[0]) {
+            case 'tuple':
+                $tys = $t->elems;
+                $offs = $lay->fields;
+                break;
+            case 'array':
+                $el = $this->layout($t->elem);
+                $tys = array_fill(0, count($ops), $t->elem);
+                $offs = array_map(fn($i) => $i * $el->size, array_keys($ops));
+                break;
+            case 'adt':
+                $adt = $this->ty($kind[1]);
+                $d = $adt->def;
+                $fields = $d->kind === 'enum' ? $d->variants[$kind[2]]->fields : $d->fields;
+                $tys = array_map(fn($f) => $this->lower->fieldTy($d, $f, $adt->args), $fields);
+                $offs = $d->kind === 'enum' ? $lay->variants[$kind[2]] : $lay->fields;
+                if ($d->kind === 'enum') {
+                    $a->load(Asm::RDI, Asm::RSP, 0);
+                    $a->movImm(Asm::RAX, $kind[2]);
+                    $a->store(Asm::RDI, 0, Asm::RAX, 4);
+                }
+                break;
+            default:
+                throw new RustError("The aggregate {$kind[0]} is not supported yet");
+        }
+        foreach ($ops as $i => $op) {
+            $a->load(Asm::RAX, Asm::RSP, 0);
+            $a->addImm(Asm::RAX, $offs[$i]);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->copyTo($op, $this->ty($tys[$i]));
+            $a->addImm(Asm::RSP, 16);
+        }
+    }
+
+    private function castTo(array $op, Ty $to): void {
+        $a = $this->a;
+        $from = $op[0] === 'const' ? $this->ty($op[1]) : $this->placeTy($op[1]);
+        // &[T; N] -> &[T]
+        if ($to instanceof TyRef && $to->inner instanceof TySlice && $from instanceof TyRef && $from->inner instanceof TyArray) {
+            $this->load($op);
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX);
+            $a->movImm(Asm::RAX, $from->inner->len);
+            $a->store(Asm::RDI, 8, Asm::RAX);
+            return;
+        }
+        if (!$this->isScalar($from) && !($from instanceof TyAdt && $from->def->kind === 'enum') && !$from instanceof TyFnDef) {
+            // same-layout reinterpretation (&mut [T] as &[T], ...)
+            $this->copyTo($op, $to);
+            return;
+        }
+        if ($from instanceof TyFnDef) {
+            $a->movLabel(Asm::RAX, $this->instance($from->def, array_map(fn($t) => $this->ty($t), $from->args)));
+        } elseif ($from instanceof TyAdt) {
+            $this->addr($op[1]);
+            $a->load(Asm::RAX, Asm::RAX, 0, 4);
+            $this->enumDiscriminantValue($from->def);
+        } else {
+            $this->load($op);
+        }
+        $a->load(Asm::RDI, Asm::RSP, 0);
+        $a->store(Asm::RDI, 0, Asm::RAX, $this->layout($to)->size);
+    }
+
+    // Maps a variant index in RAX to its discriminant value (explicit `= n`).
+    private function enumDiscriminantValue(Def $enum): void {
+        $values = [];
+        $next = 0;
+        $trivial = true;
+        foreach ($enum->variants as $v) {
+            if ($v->discr !== null) $next = $this->constInt($v->discr);
+            $values[$v->index] = $next;
+            if ($next !== $v->index) $trivial = false;
+            $next++;
+        }
+        if ($trivial) return;
+        $a = $this->a;
+        $done = $a->label();
+        foreach ($values as $idx => $val) {
+            $skip = $a->label();
+            $a->cmpImm(Asm::RAX, $idx);
+            $a->jcc(Asm::NE, $skip);
+            $a->movImm(Asm::RAX, $val);
+            $a->jmp($done);
+            $a->bind($skip);
+        }
+        $a->bind($done);
+    }
+
+    private function constInt(array $e): int {
+        if ($e['k'] === 'Lit') return (int)$e['value'];
+        if ($e['k'] === 'Unary' && $e['op'] === '-') return -$this->constInt($e['expr']);
+        if ($e['k'] === 'Paren') return $this->constInt($e['expr']);
+        throw new RustError('This enum discriminant is not supported yet');
+    }
+
+    // Rvalues with a scalar result, into RAX.
+    private function scalarRvalue(array $rv, Ty $t): void {
+        $a = $this->a;
+        switch ($rv[0]) {
+            case 'discr':
+                $this->addr($rv[1]);
+                $a->load(Asm::RAX, Asm::RAX, 0, 4);
+                return;
+            case 'un':
+                $this->load($rv[2]);
+                if ($rv[1] === '!') {
+                    if ($t instanceof TyBool) { $a->movImm(Asm::RCX, 1); $a->xor(Asm::RAX, Asm::RCX); }
+                    else $a->not(Asm::RAX);
+                    return;
+                }
+                $a->neg(Asm::RAX);
+                $this->overflowCheck($t, 'negate');
+                return;
+            case 'bin':
+                $this->binary($rv[1], $rv[2], $rv[3], $t);
+                return;
+        }
+        throw $this->ice("rvalue {$rv[0]}");
+    }
+
+    private function binary(string $op, array $x, array $y, Ty $t): void {
+        $a = $this->a;
+        $ot = $x[0] === 'const' ? $this->ty($x[1]) : $this->placeTy($x[1]);
+        $this->load($y);
+        $a->push(Asm::RAX);
+        $a->push(Asm::RAX);
+        $this->load($x);
+        $a->pop(Asm::RCX);
+        $a->pop(Asm::RCX);
+        $signed = $this->signed($ot);
+        switch ($op) {
+            case '+': $a->add(Asm::RAX, Asm::RCX); $this->overflowCheck($ot, 'add'); return;
+            case '-': $a->sub(Asm::RAX, Asm::RCX); $this->overflowCheck($ot, 'subtract'); return;
+            case '*':
+                if (!$signed && $this->layout($ot)->size === 8) {
+                    $a->mul(Asm::RCX);
+                    $this->panicIf(Asm::O, 'attempt to multiply with overflow');
+                    return;
+                }
+                $a->imul(Asm::RAX, Asm::RCX);
+                $this->overflowCheck($ot, 'multiply');
+                return;
+            case '/':
+            case '%':
+                $a->test(Asm::RCX, Asm::RCX);
+                $this->panicIf(Asm::E, $op === '/' ? 'attempt to divide by zero' : 'attempt to calculate the remainder with a divisor of zero');
+                if ($signed) {
+                    if ($this->layout($ot)->size === 8) {
+                        // i64::MIN / -1 would trap
+                        $ok = $a->label();
+                        $a->cmpImm(Asm::RCX, -1);
+                        $a->jcc(Asm::NE, $ok);
+                        $a->movImm(Asm::RDX, PHP_INT_MIN);
+                        $a->cmp(Asm::RAX, Asm::RDX);
+                        $this->panicIf(Asm::E, $op === '/' ? 'attempt to divide with overflow' : 'attempt to calculate the remainder with overflow');
+                        $a->bind($ok);
+                    }
+                    $a->cqo();
+                    $a->idiv(Asm::RCX);
+                } else {
+                    $a->movImm(Asm::RDX, 0);
+                    $a->div(Asm::RCX);
+                }
+                if ($op === '%') $a->movRR(Asm::RAX, Asm::RDX);
+                elseif ($signed) $this->overflowCheck($ot, 'divide');
+                return;
+            case '&': $a->and(Asm::RAX, Asm::RCX); return;
+            case '|': $a->or(Asm::RAX, Asm::RCX); return;
+            case '^': $a->xor(Asm::RAX, Asm::RCX); return;
+            case '<<':
+            case '>>':
+                $bits = $this->layout($ot)->size * 8;
+                $a->cmpImm(Asm::RCX, $bits);
+                $this->panicIf(Asm::AE, 'attempt to shift ' . ($op === '<<' ? 'left' : 'right') . ' with overflow');
+                $a->shiftCl($op === '<<' ? 4 : ($signed ? 7 : 5), Asm::RAX);
+                return;
+        }
+        $a->cmp(Asm::RAX, Asm::RCX);
+        $cc = match ($op) {
+            '==' => Asm::E, '!=' => Asm::NE,
+            '<' => $signed ? Asm::L : Asm::B, '<=' => $signed ? Asm::LE : Asm::BE,
+            '>' => $signed ? Asm::G : Asm::A, '>=' => $signed ? Asm::GE : Asm::AE,
+        };
+        $a->setcc($cc, Asm::RAX);
+    }
+
+    // Panics if RAX does not fit type $t (after 64-bit arithmetic on
+    // sign/zero-extended operands; 64-bit types use the flags).
+    private function overflowCheck(Ty $t, string $what): void {
+        $a = $this->a;
+        $size = $this->layout($t)->size;
+        $msg = "attempt to $what with overflow";
+        if ($size === 8) {
+            if ($what === 'divide') return; // checked before the idiv (flags are undefined after it)
+            if ($this->signed($t)) $this->panicIf(Asm::O, $msg);
+            elseif ($what !== 'divide') $this->panicIf(Asm::B, $msg);
+            return;
+        }
+        $a->extendInto(Asm::RDX, Asm::RAX, $size, $this->signed($t));
+        $a->cmp(Asm::RDX, Asm::RAX);
+        $this->panicIf(Asm::NE, $msg);
+    }
+
+    private function panicIf(int $cc, string $msg): void {
+        $a = $this->a;
+        $skip = $a->label();
+        $a->jcc($cc ^ 1, $skip);
+        $this->panic($msg);
+        $a->bind($skip);
+    }
+
+    // Writes the panic message to stderr and exits with 101, like a Rust panic.
+    private function panic(string $msg): void {
+        $a = $this->a;
+        $text = "thread 'main' panicked: $msg\n";
+        $a->movImm(Asm::RAX, 1);
+        $a->movImm(Asm::RDI, 2);
+        $a->movLabel(Asm::RSI, $this->str($text));
+        $a->movImm(Asm::RDX, strlen($text));
+        $a->syscall();
+        $a->movImm(Asm::RDI, 101);
+        $a->movImm(Asm::RAX, 60);
+        $a->syscall();
+    }
+
+    // ---- terminators -----------------------------------------------------------------------------
+
+    private function terminator(array $t): void {
+        $a = $this->a;
+        switch ($t[0]) {
+            case 'goto':
+                $a->jmp($this->bbLabels[$t[1]]);
+                return;
+            case 'switch':
+                $this->load($t[1]);
+                foreach ($t[2] as [$v, $bb]) {
+                    if ($v >= -0x80000000 && $v <= 0x7FFFFFFF) $a->cmpImm(Asm::RAX, $v);
+                    else { $a->movImm(Asm::RCX, $v); $a->cmp(Asm::RAX, Asm::RCX); }
+                    $a->jcc(Asm::E, $this->bbLabels[$bb]);
+                }
+                $a->jmp($this->bbLabels[$t[3]]);
+                return;
+            case 'return':
+                $size = $this->layout($this->ty($this->body->locals[0]->ty))->size;
+                if ($size > 0) {
+                    $a->lea(Asm::RSI, Asm::RBP, $this->slots[0]);
+                    $a->load(Asm::RDI, Asm::RBP, 16);
+                    $a->movImm(Asm::RCX, $size);
+                    $a->repMovsb();
+                }
+                $a->movRR(Asm::RSP, Asm::RBP);
+                $a->pop(Asm::RBP);
+                $a->ret();
+                return;
+            case 'unreachable':
+                $a->ud2();
+                return;
+            case 'panic':
+                $this->panic(match ($t[1]) {
+                    'unreachable' => 'internal error: entered unreachable code',
+                    'todo' => 'not yet implemented',
+                    'unimplemented' => 'not implemented',
+                    'panic' => 'explicit panic',
+                    default => $t[1],
+                });
+                return;
+            case 'call':
+                $this->call($t[1], $t[2], $t[3]);
+                $a->jmp($this->bbLabels[$t[4]]);
+                return;
+        }
+        throw $this->ice("terminator {$t[0]}");
+    }
+
+    private function opTy(array $op): Ty {
+        return $op[0] === 'const' ? $this->ty($op[1]) : $this->placeTy($op[1]);
+    }
+
+    private function call(array $callee, array $ops, Place $dest): void {
+        $a = $this->a;
+        if ($callee[0] === 'intrinsic') {
+            $this->intrinsicCall($callee[1], $ops, $dest);
+            return;
+        }
+        $sizes = [];
+        $total = 0;
+        foreach ($ops as $op) {
+            $s = self::alignUp($this->layout($this->opTy($op))->size, 8);
+            $sizes[] = $total;
+            $total += $s;
+        }
+        $pad = ($total + 8) % 16 === 0 ? 0 : 8;
+        $a->subImm(Asm::RSP, $total + $pad);
+        foreach ($ops as $i => $op) {
+            $a->lea(Asm::RAX, Asm::RSP, $sizes[$i]);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->copyTo($op, $this->opTy($op));
+            $a->addImm(Asm::RSP, 16);
+        }
+        if ($callee[0] === 'ptr') {
+            $this->load($callee[1], Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->addr($dest);
+            $a->pop(Asm::R11);
+            $a->push(Asm::RAX);
+            $a->callReg(Asm::R11);
+        } else {
+            $this->addr($dest);
+            $a->push(Asm::RAX);
+            $label = $this->instance($callee[1], array_map(fn($t) => $this->ty($t), $callee[2]));
+            $a->call($label);
+        }
+        $a->addImm(Asm::RSP, $total + $pad + 8);
+    }
+
+    // ---- intrinsics and runtime -------------------------------------------------------------------
+
+    private function intrinsicCall(string $name, array $ops, Place $dest): void {
+        $a = $this->a;
+        switch ($name) {
+            case 'print_str':
+                // (fd, &str)
+                $this->strArg($ops[1], Asm::RSI, Asm::RDX);
+                $a->push(Asm::RSI);
+                $a->push(Asm::RDX);
+                $this->load($ops[0], Asm::RDI);
+                $a->pop(Asm::RDX);
+                $a->pop(Asm::RSI);
+                $a->movImm(Asm::RAX, 1);
+                $a->syscall();
+                return;
+            case 'print_i64':
+            case 'print_u64':
+            case 'print_bool':
+            case 'print_char':
+                $this->load($ops[1], Asm::RAX);
+                $a->push(Asm::RAX);
+                $a->push(Asm::RAX);
+                $this->load($ops[0], Asm::RDI);
+                $a->pop(Asm::RAX);
+                $a->pop(Asm::RAX);
+                $a->call($this->rt($name));
+                return;
+            case 'str_eq':
+                $this->strArg($ops[0], Asm::RSI, Asm::RDX);
+                $a->push(Asm::RSI);
+                $a->push(Asm::RDX);
+                $this->strArg($ops[1], Asm::RDI, Asm::RCX);
+                $a->pop(Asm::RDX);
+                $a->pop(Asm::RSI);
+                $a->call($this->rt('str_eq'));
+                $a->push(Asm::RAX);
+                $a->push(Asm::RAX);
+                $this->addr($dest);
+                $a->pop(Asm::RCX);
+                $a->pop(Asm::RCX);
+                $a->store(Asm::RAX, 0, Asm::RCX, 1);
+                return;
+            case 'exit':
+                $this->load($ops[0], Asm::RDI);
+                $a->movImm(Asm::RAX, 60);
+                $a->syscall();
+                return;
+            case 'std_bitcopy':
+                // (r: &T) -> T: a bitwise copy of *r
+                $size = $this->layout($this->placeTy($dest))->size;
+                if ($size === 0) return;
+                $this->load($ops[0], Asm::RAX);
+                $a->push(Asm::RAX);
+                $a->push(Asm::RAX);
+                $this->addr($dest);
+                $a->movRR(Asm::RDI, Asm::RAX);
+                $a->pop(Asm::RSI);
+                $a->pop(Asm::RSI);
+                $a->movImm(Asm::RCX, $size);
+                $a->repMovsb();
+                return;
+            case 'std_bitwrite':
+                // (p: *mut T, v: T): *p = v without dropping the old value
+                $this->load($ops[0], Asm::RAX);
+                $a->push(Asm::RAX);
+                $a->push(Asm::RAX);
+                $this->copyTo($ops[1], $this->opTy($ops[1]));
+                $a->addImm(Asm::RSP, 16);
+                return;
+        }
+        throw new RustError("Unknown intrinsic `$name`");
+    }
+
+    // A &str operand's pointer and length into two registers.
+    private function strArg(array $op, int $ptr, int $len): void {
+        $a = $this->a;
+        if ($op[0] === 'const') {
+            $a->movLabel($ptr, $this->str($op[2]));
+            $a->movImm($len, strlen($op[2]));
+            return;
+        }
+        $this->addr($op[1]);
+        $a->load($ptr, Asm::RAX, 0);
+        $a->load($len, Asm::RAX, 8);
+    }
+
+    private function rt(string $name): int {
+        return $this->rt[$name] ??= $this->a->label();
+    }
+
+    private function runtime(): void {
+        $a = $this->a;
+        if (isset($this->rt['print_i64'])) {
+            // rdi = fd, rax = value
+            $a->bind($this->rt['print_i64']);
+            $pos = $a->label();
+            $a->test(Asm::RAX, Asm::RAX);
+            $a->jcc(Asm::NS, $pos);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RDI);
+            $a->movImm(Asm::RAX, 1);
+            $a->movLabel(Asm::RSI, $this->str('-'));
+            $a->movImm(Asm::RDX, 1);
+            $a->syscall();
+            $a->pop(Asm::RDI);
+            $a->pop(Asm::RAX);
+            $a->neg(Asm::RAX);
+            $a->bind($pos);
+            $a->jmp($this->rt('print_u64'));
+        }
+        if (isset($this->rt['print_u64'])) {
+            // rdi = fd, rax = value; digits built backwards on the stack
+            $a->bind($this->rt['print_u64']);
+            $a->push(Asm::RBP);
+            $a->movRR(Asm::RBP, Asm::RSP);
+            $a->subImm(Asm::RSP, 32);
+            $a->lea(Asm::RSI, Asm::RBP, 0);     // one past the buffer end
+            $a->movImm(Asm::RCX, 10);
+            $loop = $a->label();
+            $a->bind($loop);
+            $a->movImm(Asm::RDX, 0);
+            $a->div(Asm::RCX);
+            $a->addImm(Asm::RDX, 48);
+            $a->subImm(Asm::RSI, 1);
+            $a->store(Asm::RSI, 0, Asm::RDX, 1);
+            $a->test(Asm::RAX, Asm::RAX);
+            $a->jcc(Asm::NE, $loop);
+            $a->lea(Asm::RDX, Asm::RBP, 0);
+            $a->sub(Asm::RDX, Asm::RSI);
+            $a->movImm(Asm::RAX, 1);
+            $a->syscall();
+            $a->movRR(Asm::RSP, Asm::RBP);
+            $a->pop(Asm::RBP);
+            $a->ret();
+        }
+        if (isset($this->rt['print_bool'])) {
+            $a->bind($this->rt['print_bool']);
+            $f = $a->label();
+            $a->test(Asm::RAX, Asm::RAX);
+            $a->jcc(Asm::E, $f);
+            $a->movLabel(Asm::RSI, $this->str('true'));
+            $a->movImm(Asm::RDX, 4);
+            $a->movImm(Asm::RAX, 1);
+            $a->syscall();
+            $a->ret();
+            $a->bind($f);
+            $a->movLabel(Asm::RSI, $this->str('false'));
+            $a->movImm(Asm::RDX, 5);
+            $a->movImm(Asm::RAX, 1);
+            $a->syscall();
+            $a->ret();
+        }
+        if (isset($this->rt['print_char'])) {
+            // UTF-8 encode rax into a stack buffer
+            $a->bind($this->rt['print_char']);
+            $a->push(Asm::RBP);
+            $a->movRR(Asm::RBP, Asm::RSP);
+            $a->subImm(Asm::RSP, 16);
+            $a->lea(Asm::RSI, Asm::RBP, -16);
+            $two = $a->label(); $three = $a->label(); $four = $a->label(); $write = $a->label();
+            $a->cmpImm(Asm::RAX, 0x80);
+            $a->jcc(Asm::AE, $two);
+            $a->store(Asm::RSI, 0, Asm::RAX, 1);
+            $a->movImm(Asm::RDX, 1);
+            $a->jmp($write);
+            $a->bind($two);
+            $a->cmpImm(Asm::RAX, 0x800);
+            $a->jcc(Asm::AE, $three);
+            $this->utf8Bytes(2);
+            $a->jmp($write);
+            $a->bind($three);
+            $a->cmpImm(Asm::RAX, 0x10000);
+            $a->jcc(Asm::AE, $four);
+            $this->utf8Bytes(3);
+            $a->jmp($write);
+            $a->bind($four);
+            $this->utf8Bytes(4);
+            $a->bind($write);
+            $a->movImm(Asm::RAX, 1);
+            $a->syscall();
+            $a->movRR(Asm::RSP, Asm::RBP);
+            $a->pop(Asm::RBP);
+            $a->ret();
+        }
+        if (isset($this->rt['str_eq'])) {
+            // (rsi, rdx) == (rdi, rcx) -> rax
+            $a->bind($this->rt['str_eq']);
+            $no = $a->label(); $yes = $a->label(); $loop = $a->label();
+            $a->cmp(Asm::RDX, Asm::RCX);
+            $a->jcc(Asm::NE, $no);
+            $a->bind($loop);
+            $a->test(Asm::RCX, Asm::RCX);
+            $a->jcc(Asm::E, $yes);
+            $a->load(Asm::RAX, Asm::RSI, 0, 1);
+            $a->load(Asm::R8, Asm::RDI, 0, 1);
+            $a->cmp(Asm::RAX, Asm::R8);
+            $a->jcc(Asm::NE, $no);
+            $a->addImm(Asm::RSI, 1);
+            $a->addImm(Asm::RDI, 1);
+            $a->subImm(Asm::RCX, 1);
+            $a->jmp($loop);
+            $a->bind($yes);
+            $a->movImm(Asm::RAX, 1);
+            $a->ret();
+            $a->bind($no);
+            $a->movImm(Asm::RAX, 0);
+            $a->ret();
+        }
+    }
+
+    // Writes the $n-byte UTF-8 encoding of the code point in RAX to [rsi],
+    // sets RDX = $n.
+    private function utf8Bytes(int $n): void {
+        $a = $this->a;
+        $lead = [2 => 0xC0, 3 => 0xE0, 4 => 0xF0][$n];
+        for ($i = $n - 1; $i >= 1; $i--) {
+            $a->movRR(Asm::RCX, Asm::RAX);
+            $a->movImm(Asm::R8, 6 * ($n - 1 - $i));
+            $this->shrBy(Asm::RCX, Asm::R8);
+            $a->andImm(Asm::RCX, 0x3F);
+            $a->addImm(Asm::RCX, 0x80);
+            $a->store(Asm::RSI, $i, Asm::RCX, 1);
+        }
+        $a->movRR(Asm::RCX, Asm::RAX);
+        $a->movImm(Asm::R8, 6 * ($n - 1));
+        $this->shrBy(Asm::RCX, Asm::R8);
+        $a->addImm(Asm::RCX, $lead);
+        $a->store(Asm::RSI, 0, Asm::RCX, 1);
+        $a->movImm(Asm::RDX, $n);
+    }
+
+    // $reg >>= $by (logical), via CL.
+    private function shrBy(int $reg, int $by): void {
+        $a = $this->a;
+        $a->push(Asm::RCX);
+        $a->movRR(Asm::RCX, $by);
+        if ($reg === Asm::RCX) {
+            $a->pop(Asm::R9);
+            $a->shiftCl(5, Asm::R9);
+            $a->movRR(Asm::RCX, Asm::R9);
+            return;
+        }
+        $a->shiftCl(5, $reg);
+        $a->pop(Asm::RCX);
+    }
+}

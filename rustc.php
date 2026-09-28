@@ -38,6 +38,19 @@ if (!file_exists($input)) {
     exit(1);
 }
 
+// The new pipeline (src/Middle), while it grows to replace this one.
+if (getenv('RUSTC_PHP_PIPELINE') === 'new') {
+    require_once __DIR__ . '/src/Middle/Pipeline.php';
+    try {
+        Pipeline::compile($input, $output, getenv('RUSTC_PHP_DUMP_MIR') === '1');
+        echo "Compiled $input -> $output\n";
+    } catch (RuntimeException $e) {
+        fwrite(STDERR, "Error: {$e->getMessage()}\n");
+        exit(1);
+    }
+    exit(0);
+}
+
 try {
     $ast     = (new ModuleResolver())->resolve($input);
     $ast     = (new ForLoopDesugar())->desugar($ast);

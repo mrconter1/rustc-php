@@ -1,0 +1,1831 @@
+<?php
+
+require_once __DIR__ . '/Resolver.php';
+require_once __DIR__ . '/Infer.php';
+require_once __DIR__ . '/Mir.php';
+require_once __DIR__ . '/../Syntax/SynParser.php';
+
+final class RustError extends RuntimeException {}
+
+// Type checks each function body and builds its MIR in the same pass, in
+// source order, the way rustc's type checker walks a body: an expression's
+// type must be known (or inferable later) when it is used, and a method call
+// needs its receiver's type at that point ("type annotations needed").
+final class Lower {
+    public array $bodies = [];      // fn def id => Body
+    private array $sigs = [];       // fn def id => signature
+    private array $inherent = [];   // type head => [impl Def]
+    private array $implSelf = [];   // impl def id => Ty (in the impl's own parameters)
+
+    // per body
+    private Body $body;
+    private Infer $inf;
+    private int $bb;
+    private bool $dead = false;
+    private array $scopes = [];     // [name => local id] innermost last
+    private array $loops = [];      // [label, break bb, continue bb, result local|null]
+    private Def $fn;
+    private Def $scopeDef;          // module or block scope names resolve in
+    private array $env;             // generic environment of the current item
+    private array $pendingChecks = [];
+
+    public function __construct(private Resolver $r, private array $tokens, private array $preludeTokens) {
+        foreach ($r->impls as $im) {
+            if ($im->syn['trait'] !== null) continue;
+            $env = $this->envFor($im);
+            $self = $this->lowerTy($im->syn['self'], $env);
+            $this->implSelf[$im->id] = $self;
+            $this->inherent[$this->headKey($self)][] = $im;
+        }
+    }
+
+    // ---- entry -----------------------------------------------------------------------
+
+    public function lowerAll(): void {
+        foreach ($this->r->all as $d) {
+            if ($d->kind === 'fn' && $d->syn['body'] !== null && $d->parent?->kind !== 'trait') {
+                $this->bodies[$d->id] = $this->lowerFn($d);
+            }
+        }
+    }
+
+    public function main(): Def {
+        $m = $this->r->root->values['main'] ?? null;
+        if ($m === null || $m->kind !== 'fn') throw new RustError('`main` function not found in crate');
+        return $m;
+    }
+
+    private function tokensOf(Def $d): array {
+        $root = $d;
+        while ($root->parent !== null) $root = $root->parent;
+        return $root === $this->r->prelude ? $this->preludeTokens : $this->tokens;
+    }
+
+    private function err(string $msg, ?array $node = null): RustError {
+        $line = $node['l'] ?? null;
+        return new RustError($msg . ($line ? " at line $line" : ''));
+    }
+
+    // ---- generics and signatures ------------------------------------------------------
+
+    // [name => TyParam] for the item and its enclosing impl, and `Self`.
+    private function envFor(Def $d): array {
+        $params = [];
+        $self = null;
+        $chain = [];
+        for ($x = $d; $x !== null && !in_array($x->kind, ['mod', 'block'], true); $x = $x->parent) array_unshift($chain, $x);
+        foreach ($chain as $x) {
+            foreach ($x->syn['generics'] ?? [] as $i => $g) {
+                if ($g['k'] === 'TypeParam') $params[$g['name']] = Ty::param($g['name'], $i, $x->id);
+            }
+        }
+        $env = ['params' => $params, 'self' => null, 'infer' => null];
+        foreach ($chain as $x) {
+            if ($x->kind === 'impl') $env['self'] = $this->implSelf[$x->id] ?? $this->lowerTy($x->syn['self'], $env);
+        }
+        return $env;
+    }
+
+    // The generic parameters an item declares itself (not its impl's).
+    private function ownParams(Def $d): array {
+        $out = [];
+        foreach ($d->syn['generics'] ?? [] as $i => $g) {
+            if ($g['k'] === 'TypeParam') $out[] = Ty::param($g['name'], $i, $d->id);
+        }
+        return $out;
+    }
+
+    // All parameters in scope of an item, impl's first: what a call must
+    // supply arguments for.
+    private function allParams(Def $d): array {
+        $out = [];
+        if ($d->parent?->kind === 'impl') $out = $this->ownParams($d->parent);
+        return [...$out, ...$this->ownParams($d)];
+    }
+
+    private function sig(Def $f): array {
+        if (isset($this->sigs[$f->id])) return $this->sigs[$f->id];
+        $env = $this->envFor($f);
+        $params = [];
+        $selfKind = null;
+        foreach ($f->syn['params'] as $p) {
+            if ($p['k'] === 'SelfParam') {
+                if ($env['self'] === null) throw $this->err("`self` parameter is only allowed in associated functions", $f->syn);
+                if ($p['type'] !== null) { $t = $this->lowerTy($p['type'], $env); $selfKind = 'typed'; }
+                elseif ($p['ref']) { $t = Ty::ref($env['self'], $p['mut']); $selfKind = $p['mut'] ? 'mut' : 'ref'; }
+                else { $t = $env['self']; $selfKind = 'value'; }
+                $params[] = $t;
+                continue;
+            }
+            if ($p['k'] !== 'Param') throw $this->err('This parameter form is not supported yet', $f->syn);
+            $params[] = $this->lowerTy($p['type'], $env);
+        }
+        $ret = $f->syn['ret'] !== null ? $this->lowerTy($f->syn['ret'], $env) : Ty::unit();
+        return $this->sigs[$f->id] = ['params' => $params, 'ret' => $ret, 'self' => $selfKind, 'env' => $env];
+    }
+
+    // ---- types from syntax ---------------------------------------------------------------
+
+    public function lowerTy(array $t, array $env): Ty {
+        switch ($t['k']) {
+            case 'ParenType': return $this->lowerTy($t['type'], $env);
+            case 'NeverType': return Ty::never();
+            case 'TupleType': return Ty::tuple(array_map(fn($e) => $this->lowerTy($e, $env), $t['elems']));
+            case 'RefType': return Ty::ref($this->lowerTy($t['type'], $env), $t['mut']);
+            case 'PtrType': return Ty::ptr($this->lowerTy($t['type'], $env), $t['mut']);
+            case 'SliceType': return Ty::slice($this->lowerTy($t['elem'], $env));
+            case 'ArrayType': return Ty::array($this->lowerTy($t['elem'], $env), $this->constUsize($t['len'], $env));
+            case 'InferType':
+                if ($env['infer'] === null) throw $this->err('the placeholder `_` is not allowed within types on item signatures', $t);
+                return $env['infer']->fresh();
+            case 'FnPtrType':
+                $ret = $t['ret'] !== null ? $this->lowerTy($t['ret'], $env) : Ty::unit();
+                return Ty::fnPtr(array_map(fn($p) => $this->lowerTy($p, $env), $t['params']), $ret);
+            case 'PathType':
+                return $this->pathTy($t['path'], $env, $t);
+        }
+        throw $this->err("The type {$t['k']} is not supported by the new pipeline yet", $t);
+    }
+
+    private function pathTy(array $path, array $env, array $node): Ty {
+        if ($path['k'] === 'QPath') throw $this->err('Qualified paths are not supported yet', $node);
+        $segs = $path['segs'];
+        if (count($segs) === 1 && !$path['global']) {
+            $name = $segs[0]['name'];
+            if ($name === 'Self' && $env['self'] !== null) return $env['self'];
+            if (isset($env['params'][$name])) return $env['params'][$name];
+        }
+        $scope = $env['scope'] ?? $this->scopeDef ?? $this->r->root;
+        $res = $this->r->resolvePath(array_map(fn($s) => $s['name'], $segs), 'types', $scope);
+        if ($res === null || $res[1]) {
+            if (count($segs) === 1 && !isset($segs[0]['args'])) {
+                $n = $segs[0]['name'];
+                if (in_array($n, Ty::INT_NAMES, true)) return Ty::int($n);
+                if ($n === 'bool') return Ty::bool();
+                if ($n === 'char') return Ty::char();
+                if ($n === 'str') return Ty::str();
+            }
+            throw $this->err('cannot find type `' . implode('::', array_map(fn($s) => $s['name'], $segs)) . '` in this scope', $node);
+        }
+        $d = $res[0];
+        $args = [];
+        foreach (end($segs)['args'] ?? [] as $a) {
+            if ($a['k'] === 'TypeArg') $args[] = $this->lowerTy($a['type'], $env);
+            elseif ($a['k'] !== 'LifetimeArg') throw $this->err('This generic argument is not supported yet', $node);
+        }
+        switch ($d->kind) {
+            case 'struct': case 'enum': case 'union':
+                $want = count($this->ownParams($d));
+                if (!$args && $want) {
+                    if ($env['infer'] === null) throw $this->err("missing generics for `{$d->name}`", $node);
+                    for ($i = 0; $i < $want; $i++) $args[] = $env['infer']->fresh();
+                }
+                if (count($args) !== $want) throw $this->err("this struct takes $want generic arguments but " . count($args) . " were supplied", $node);
+                return Ty::adt($d, $args);
+            case 'type':
+                $aenv = ['params' => [], 'self' => null, 'infer' => $env['infer'], 'scope' => $d->scope()];
+                $ty = $this->lowerTy($d->syn['type'], $aenv);
+                $map = [];
+                foreach ($this->ownParams($d) as $i => $p) $map[$p->owner . ':' . $p->index] = $args[$i] ?? $env['infer']?->fresh() ?? Ty::unit();
+                return Ty::subst($ty, $map);
+        }
+        throw $this->err("expected type, found {$d->kind} `{$d->name}`", $node);
+    }
+
+    // An array length: a literal or a const.
+    private function constUsize(array $e, array $env): int {
+        $v = $this->constEval($e, $env['scope'] ?? $this->scopeDef ?? $this->r->root);
+        if (!is_int($v)) throw $this->err('This array length is not supported yet', $e);
+        return $v;
+    }
+
+    // Evaluates simple constant expressions (literals, arithmetic, other consts).
+    private function constEval(array $e, Def $scope): mixed {
+        switch ($e['k']) {
+            case 'Lit':
+                if ($e['type'] === 'INT_LIT') return (int)$e['value'];
+                if ($e['type'] === 'TRUE') return true;
+                if ($e['type'] === 'FALSE') return false;
+                break;
+            case 'Paren': return $this->constEval($e['expr'], $scope);
+            case 'Block':
+                if (count($e['stmts']) === 1 && $e['stmts'][0]['k'] === 'ExprStmt') return $this->constEval($e['stmts'][0]['expr'], $scope);
+                break;
+            case 'Unary':
+                if ($e['op'] === '-') return -$this->constEval($e['expr'], $scope);
+                break;
+            case 'Binary':
+                $a = $this->constEval($e['lhs'], $scope);
+                $b = $this->constEval($e['rhs'], $scope);
+                return match ($e['op']) {
+                    '+' => $a + $b, '-' => $a - $b, '*' => $a * $b,
+                    '/' => intdiv($a, $b), '%' => $a % $b, '<<' => $a << $b, '>>' => $a >> $b,
+                    '&' => $a & $b, '|' => $a | $b, '^' => $a ^ $b,
+                };
+            case 'Cast': return $this->constEval($e['expr'], $scope);
+            case 'PathExpr':
+                $res = $this->r->resolvePath(array_map(fn($s) => $s['name'], $e['path']['segs']), 'values', $scope);
+                if ($res !== null && !$res[1] && $res[0]->kind === 'const') return $this->constEval($res[0]->syn['value'], $res[0]->scope());
+                break;
+        }
+        throw $this->err('This constant expression is not supported yet', $e);
+    }
+
+    // Where inherent impls of a type are filed.
+    private function headKey(Ty $t): string {
+        return match (true) {
+            $t instanceof TyAdt => 'adt' . $t->def->id,
+            $t instanceof TyInt, $t instanceof TyBool, $t instanceof TyChar, $t instanceof TyStr => $t->key,
+            $t instanceof TyRef => 'ref',
+            $t instanceof TySlice => 'slice',
+            $t instanceof TyArray => 'array',
+            default => 'other',
+        };
+    }
+
+    // ---- bodies ------------------------------------------------------------------------
+
+    private function lowerFn(Def $f): Body {
+        $sig = $this->sig($f);
+        $this->fn = $f;
+        $this->inf = new Infer();
+        $this->env = $sig['env'];
+        $this->env['infer'] = $this->inf;
+        $this->scopeDef = $f->scope();
+        $this->body = new Body($f, $this->allParams($f));
+        $this->scopes = [[]];
+        $this->loops = [];
+        $this->dead = false;
+        $this->body->newLocal($sig['ret'], 'return');
+        $this->bb = $this->body->newBlock();
+        $patterned = [];
+        foreach ($f->syn['params'] as $i => $p) {
+            $ty = $sig['params'][$i];
+            if ($p['k'] === 'SelfParam') {
+                $l = $this->body->newLocal($ty, 'self', $p['mut'] && !$p['ref']);
+                $this->scopes[0]['self'] = $l;
+            } elseif ($p['pat']['k'] === 'IdentPat' && $p['pat']['sub'] === null && !$p['pat']['ref']) {
+                $l = $this->body->newLocal($ty, $p['pat']['name'], $p['pat']['mut']);
+                $this->scopes[0][$p['pat']['name']] = $l;
+            } else {
+                $l = $this->body->newLocal($ty, null);
+                $patterned[] = [$p['pat'], $l, $ty];
+            }
+            $this->body->argCount++;
+        }
+        foreach ($patterned as [$pat, $l, $ty]) $this->bindIrrefutable($pat, new Place($l), $ty);
+        $v = $this->block($f->syn['body'], $sig['ret']);
+        if (!$this->dead) {
+            $this->coerceInto(new Place(0), $v, $sig['ret'], $f->syn['body']);
+            $this->term(['return']);
+        }
+        $this->finish();
+        return $this->body;
+    }
+
+    // Resolves every inference variable in the body, defaulting integer
+    // literals to i32; anything still unknown is "type annotations needed".
+    private function finish(): void {
+        foreach ($this->pendingChecks as $c) $c();
+        $this->pendingChecks = [];
+        $deep = fn(Ty $t) => $this->inf->deep($t, true);
+        foreach ($this->body->locals as $l) {
+            $l->ty = $deep($l->ty);
+            if ($l->ty->hasInfer()) throw new RustError("type annotations needed" . ($l->name ? " for `{$l->name}`" : '') . " in `{$this->fn->name}`");
+        }
+        foreach ($this->body->blocks as $b) {
+            foreach ($b->stmts as $k => $s) $b->stmts[$k] = $this->mapTys($s, $deep);
+            if ($b->term === null) $b->term = ['unreachable'];
+            $b->term = $this->mapTys($b->term, $deep);
+        }
+    }
+
+    // Applies $f to every Ty inside a MIR statement / terminator / operand.
+    private function mapTys(mixed $x, callable $f): mixed {
+        if ($x instanceof Ty) return $f($x);
+        if ($x instanceof Place) {
+            if (!$x->proj) return $x;
+            return new Place($x->local, array_map(fn($p) => [$p[0], $p[1], $f($p[2])], $x->proj));
+        }
+        if (is_array($x)) {
+            foreach ($x as $k => $v) $x[$k] = $this->mapTys($v, $f);
+        }
+        return $x;
+    }
+
+    // ---- emitting ------------------------------------------------------------------------
+
+    private function emit(array $stmt): void {
+        $this->body->blocks[$this->bb]->stmts[] = $stmt;
+    }
+
+    private function assign(Place $p, array $rv): void {
+        $this->emit(['assign', $p, $rv]);
+    }
+
+    private function term(array $t): void {
+        $this->body->blocks[$this->bb]->term = $t;
+    }
+
+    private function gotoNew(): int {
+        $n = $this->body->newBlock();
+        $this->term(['goto', $n]);
+        $this->bb = $n;
+        return $n;
+    }
+
+    // After a jump that does not come back: later code is unreachable.
+    private function diverge(array $t): void {
+        $this->term($t);
+        $this->bb = $this->body->newBlock();
+        $this->dead = true;
+    }
+
+    private function temp(Ty $ty): Place {
+        return new Place($this->body->newLocal($ty));
+    }
+
+    private function unit(): array {
+        return ['const', Ty::unit(), null];
+    }
+
+    private function opTy(array $op): Ty {
+        return $op[0] === 'const' ? $op[1] : $this->body->placeTy($op[1]);
+    }
+
+    // Moves unless the type is Copy.
+    private function use(Place $p): array {
+        return [$this->isCopy($this->body->placeTy($p)) ? 'copy' : 'move', $p];
+    }
+
+    public function isCopy(Ty $t): bool {
+        $t = $this->inf->shallow($t);
+        if ($t instanceof TyInt || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyNever
+            || $t instanceof TyPtr || $t instanceof TyFnDef || $t instanceof TyFnPtr || $t instanceof TyInfer) return true;
+        if ($t instanceof TyRef) return !$t->mut;
+        if ($t instanceof TyTuple) { foreach ($t->elems as $e) if (!$this->isCopy($e)) return false; return true; }
+        if ($t instanceof TyArray) return $this->isCopy($t->elem);
+        if ($t instanceof TyAdt) {
+            // #[derive(Copy)] adds `T: Copy` for every parameter
+            if (!in_array('Copy', $t->def->derives, true)) return false;
+            foreach ($t->args as $arg) if (!$this->isCopy($arg)) return false;
+            return true;
+        }
+        if ($t instanceof TyParam) return $this->paramHasBound($t, 'Copy');
+        return false;
+    }
+
+    private function paramHasBound(TyParam $p, string $trait): bool {
+        $d = $this->r->all[$p->owner];
+        $g = $d->syn['generics'][$p->index] ?? null;
+        foreach ($g['bounds'] ?? [] as $b) {
+            if ($b['k'] === 'TraitBound' && end($b['path']['segs'])['name'] === $trait) return true;
+        }
+        foreach ($d->syn['where'] ?? [] as $w) {
+            if ($w['k'] === 'TypePred' && $w['type']['k'] === 'PathType' && count($w['type']['path']['segs'] ?? []) === 1
+                && $w['type']['path']['segs'][0]['name'] === $p->name) {
+                foreach ($w['bounds'] as $b) {
+                    if ($b['k'] === 'TraitBound' && end($b['path']['segs'])['name'] === $trait) return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private function unifyOrFail(Ty $want, Ty $got, ?array $node): void {
+        if (!$this->inf->unify($want, $got)) {
+            throw $this->err('mismatched types: expected `' . $this->inf->deep($want) . '`, found `' . $this->inf->deep($got) . '`', $node);
+        }
+    }
+
+    // Stores $op into $dest, applying the coercions Rust allows at such a
+    // site: &mut T to &T, &[T; N] to &[T], ! to anything.
+    private function coerceInto(Place $dest, array $op, Ty $want, ?array $node): void {
+        $this->assign($dest, $this->coerce($op, $want, $node));
+    }
+
+    private function coerce(array $op, Ty $want, ?array $node): array {
+        $got = $this->inf->shallow($this->opTy($op));
+        $w = $this->inf->shallow($want);
+        if ($got instanceof TyNever) return ['use', $op];
+        if ($got instanceof TyRef && $w instanceof TyRef && !$w->mut) {
+            $gi = $this->inf->shallow($got->inner);
+            $wi = $this->inf->shallow($w->inner);
+            if ($gi instanceof TyArray && $wi instanceof TySlice) {
+                $this->unifyOrFail($wi->elem, $gi->elem, $node);
+                return ['cast', $op, $w];
+            }
+            if ($got->mut) {
+                $this->unifyOrFail($wi, $gi, $node);
+                return ['cast', $op, $w];
+            }
+        }
+        if ($got instanceof TyFnDef && $w instanceof TyFnPtr) return ['cast', $op, $w];
+        $this->unifyOrFail($want, $got, $node);
+        return ['use', $op];
+    }
+
+    // ---- blocks and statements ---------------------------------------------------------------
+
+    private function block(array $blk, ?Ty $expect): array {
+        $savedScope = $this->scopeDef;
+        $key = Resolver::blockKey($blk);
+        if ($key !== null && isset($this->r->blockScopes[$key])) $this->scopeDef = $this->r->blockScopes[$key];
+        $this->scopes[] = [];
+        $value = null;
+        $stmts = $blk['stmts'];
+        $n = count($stmts);
+        foreach ($stmts as $i => $s) {
+            $last = $i === $n - 1;
+            switch ($s['k']) {
+                case 'Let':
+                    $this->let($s);
+                    break;
+                case 'ItemStmt':
+                    break;
+                case 'ExprStmt':
+                    if ($last && !$s['semi']) {
+                        $value = $this->expr($s['expr'], $expect);
+                    } else {
+                        $op = $this->expr($s['expr'], $s['semi'] ? null : Ty::unit());
+                        if (!$s['semi']) $this->unifyOrFail(Ty::unit(), $this->opTy($op), $s['expr']);
+                    }
+                    break;
+                case 'MacroStmt':
+                    $this->macro($s['mac'], $s);
+                    break;
+                default:
+                    throw $this->err("The statement {$s['k']} is not supported yet", $s);
+            }
+        }
+        array_pop($this->scopes);
+        $this->scopeDef = $savedScope;
+        if ($value === null) $value = $this->dead ? ['const', Ty::never(), null] : $this->unit();
+        return $value;
+    }
+
+    private function let(array $s): void {
+        $ty = $s['type'] !== null ? $this->lowerTy($s['type'], $this->env) : $this->inf->fresh();
+        if ($s['init'] === null) {
+            if ($s['pat']['k'] !== 'IdentPat') throw $this->err('A pattern `let` without a value is not supported yet', $s);
+            $this->declare($s['pat']['name'], $this->body->newLocal($ty, $s['pat']['name'], $s['pat']['mut']));
+            return;
+        }
+        $op = $this->expr($s['init'], $ty);
+        if ($s['pat']['k'] === 'IdentPat' && $s['pat']['sub'] === null && !$s['pat']['ref'] && !$this->isPathPattern($s['pat'])) {
+            $l = $this->body->newLocal($ty, $s['pat']['name'], $s['pat']['mut']);
+            $this->coerceInto(new Place($l), $op, $ty, $s);
+            $this->declare($s['pat']['name'], $l);
+            return;
+        }
+        $tmp = $this->temp($ty);
+        $this->coerceInto($tmp, $op, $ty, $s);
+        if ($s['else'] !== null) {
+            $fail = $this->body->newBlock();
+            $bind = $this->matchPattern($s['pat'], $tmp, $ty, $fail, 'move');
+            $cont = $this->bb;
+            $this->bb = $fail;
+            $this->dead = false;
+            $this->block($s['else'], Ty::never());
+            if (!$this->dead) throw $this->err('`else` clause of `let...else` does not diverge', $s);
+            $this->bb = $cont;
+            $this->dead = false;
+            $this->applyBindings($bind);
+            return;
+        }
+        $this->bindIrrefutable($s['pat'], $tmp, $ty);
+    }
+
+    private function bindIrrefutable(array $pat, Place $p, Ty $ty): void {
+        $fail = $this->body->newBlock();
+        $bind = $this->matchPattern($pat, $p, $ty, $fail, 'move');
+        $this->body->blocks[$fail]->term = ['unreachable'];
+        $this->applyBindings($bind);
+    }
+
+    private function declare(string $name, int $local): void {
+        $this->scopes[count($this->scopes) - 1][$name] = $local;
+    }
+
+    private function lookupLocal(string $name): ?int {
+        for ($i = count($this->scopes) - 1; $i >= 0; $i--) {
+            if (isset($this->scopes[$i][$name])) return $this->scopes[$i][$name];
+        }
+        return null;
+    }
+
+    // ---- expressions --------------------------------------------------------------------------
+
+    // Lowers $e to an operand; $expect is the type the context wants, used to
+    // type literals (it is a hint: callers still unify).
+    private function expr(array $e, ?Ty $expect = null): array {
+        switch ($e['k']) {
+            case 'Lit': return $this->lit($e, $expect);
+            case 'Paren': return $this->expr($e['expr'], $expect);
+            case 'Block': return $this->block($e, $expect);
+            case 'Unsafe': return $this->block($e['block'], $expect);
+            case 'PathExpr': return $this->pathExpr($e, $expect);
+            case 'Tuple':
+                $ops = [];
+                $want = $expect !== null ? $this->inf->shallow($expect) : null;
+                foreach ($e['elems'] as $i => $el) {
+                    $hint = $want instanceof TyTuple ? ($want->elems[$i] ?? null) : null;
+                    $ops[] = $this->operandOf($this->expr($el, $hint));
+                }
+                $ty = Ty::tuple(array_map(fn($o) => $this->opTy($o), $ops));
+                $t = $this->temp($ty);
+                $this->assign($t, ['agg', ['tuple'], $ops]);
+                return $this->use($t);
+            case 'Binary': return $this->binary($e, $expect);
+            case 'Unary': return $this->unary($e, $expect);
+            case 'AddrOf':
+                if ($e['raw']) {
+                    $p = $this->place($e['expr']);
+                    $t = $this->temp(Ty::ptr($this->body->placeTy($p), $e['mut']));
+                    $this->assign($t, ['addr', $e['mut'], $p]);
+                    return ['copy', $t];
+                }
+                $inner = $expect !== null && ($x = $this->inf->shallow($expect)) instanceof TyRef ? $x->inner : null;
+                $p = $this->placeOrTemp($e['expr'], $inner);
+                $t = $this->temp(Ty::ref($this->body->placeTy($p), $e['mut']));
+                $this->assign($t, ['ref', $e['mut'], $p]);
+                return $this->use($t);
+            case 'Field':
+            case 'Index':
+                return $this->use($this->place($e));
+            case 'Assign': return $this->assignExpr($e);
+            case 'If': return $this->ifExpr($e, $expect);
+            case 'While': return $this->whileExpr($e);
+            case 'Loop': return $this->loopExpr($e, $expect);
+            case 'For': return $this->forExpr($e);
+            case 'LabeledBlock': return $this->labeledBlock($e, $expect);
+            case 'Match': return $this->matchExpr($e, $expect);
+            case 'Return':
+                $ret = $this->body->locals[0]->ty;
+                $v = $e['value'] !== null ? $this->expr($e['value'], $ret) : $this->unit();
+                $this->coerceInto(new Place(0), $v, $ret, $e);
+                $this->diverge(['return']);
+                return ['const', Ty::never(), null];
+            case 'Break': return $this->breakExpr($e);
+            case 'Continue':
+                $loop = $this->findLoop($e['label'], $e, true);
+                $this->diverge(['goto', $loop[2]]);
+                return ['const', Ty::never(), null];
+            case 'Call': return $this->call($e, $expect);
+            case 'MethodCall': return $this->methodCall($e, $expect);
+            case 'Cast': return $this->cast($e);
+            case 'StructLit': return $this->structLit($e, $expect);
+            case 'Array':
+                $want = $expect !== null ? $this->inf->shallow($expect) : null;
+                $elemTy = $want instanceof TyArray ? $want->elem : $this->inf->fresh();
+                $ops = [];
+                foreach ($e['elems'] as $el) {
+                    $op = $this->expr($el, $elemTy);
+                    $t = $this->temp($elemTy);
+                    $this->coerceInto($t, $op, $elemTy, $el);
+                    $ops[] = $this->use($t);
+                }
+                $t = $this->temp(Ty::array($elemTy, count($ops)));
+                $this->assign($t, ['agg', ['array'], $ops]);
+                return $this->use($t);
+            case 'ArrayRepeat':
+                $want = $expect !== null ? $this->inf->shallow($expect) : null;
+                $elemTy = $want instanceof TyArray ? $want->elem : $this->inf->fresh();
+                $n = $this->constUsize($e['len'], $this->env);
+                $op = $this->expr($e['elem'], $elemTy);
+                $one = $this->temp($elemTy);
+                $this->coerceInto($one, $op, $elemTy, $e);
+                $t = $this->temp(Ty::array($elemTy, $n));
+                $this->assign($t, ['agg', ['array'], array_fill(0, $n, ['copy', $one])]);
+                return $this->use($t);
+            case 'MacroExpr': return $this->macro($e['mac'], $e, $expect);
+        }
+        throw $this->err("The expression {$e['k']} is not supported by the new pipeline yet", $e);
+    }
+
+    // An operand that stays valid while later operands are evaluated: a
+    // place operand is copied into a temporary first.
+    private function operandOf(array $op): array {
+        if ($op[0] === 'const') return $op;
+        $t = $this->temp($this->opTy($op));
+        $this->assign($t, ['use', $op]);
+        return [$op[0], $t];
+    }
+
+    private function lit(array $e, ?Ty $expect): array {
+        switch ($e['type']) {
+            case 'TRUE': return ['const', Ty::bool(), true];
+            case 'FALSE': return ['const', Ty::bool(), false];
+            case 'CHAR_LIT': return ['const', Ty::char(), mb_ord($e['value'], 'UTF-8')];
+            case 'STR_LIT': return ['const', Ty::ref(Ty::str()), $e['value']];
+            case 'INT_LIT':
+                $v = $e['value'];
+                if (is_string($v)) $v = (int)$v;
+                if ($e['suffix'] !== null && $e['suffix'] !== '') {
+                    if (!in_array($e['suffix'], Ty::INT_NAMES, true)) throw $this->err("invalid suffix `{$e['suffix']}`", $e);
+                    $ty = Ty::int($e['suffix']);
+                } else {
+                    $w = $expect !== null ? $this->inf->shallow($expect) : null;
+                    $ty = $w instanceof TyInt ? $w : $this->inf->fresh(true);
+                    if ($w instanceof TyInfer && $w->int) $ty = $w;
+                }
+                $this->pendingChecks[] = function () use ($ty, $v, $e) {
+                    $t = $this->inf->deep($ty, true);
+                    if ($t instanceof TyInt && $t->bits < 64) {
+                        $max = $t->signed ? (1 << ($t->bits - 1)) : (1 << $t->bits) - 1;
+                        if ($v > $max && !($t->signed && $v === $max + 1)) throw $this->err("literal out of range for `{$t->name}`", $e);
+                    }
+                };
+                return ['const', $ty, $v];
+        }
+        throw $this->err("The literal {$e['type']} is not supported yet", $e);
+    }
+
+    private function isPathPattern(array $pat): bool {
+        if ($pat['k'] !== 'IdentPat' || $pat['sub'] !== null || $pat['mut'] || $pat['ref']) return false;
+        $d = $this->r->lookupScoped($pat['name'], 'values', $this->scopeDef);
+        return $d !== null && (($d->kind === 'variant' || $d->kind === 'struct') && $d->shape === 'unit' || $d->kind === 'const');
+    }
+
+    // ---- paths ----------------------------------------------------------------------------------
+
+    private function pathExpr(array $e, ?Ty $expect): array {
+        $segs = $e['path']['segs'] ?? null;
+        if ($e['path']['k'] === 'Path' && count($segs) === 1 && !$e['path']['global'] && !isset($segs[0]['args'])) {
+            $l = $this->lookupLocal($segs[0]['name']);
+            if ($l !== null) return $this->use(new Place($l));
+        }
+        $v = $this->valuePath($e['path'], $e);
+        return $v;
+    }
+
+    // A path to a value that is not a local: a function (as a zero-sized fn
+    // item), a const, a unit struct or variant, an associated function.
+    private function valuePath(array $path, array $node): array {
+        [$d, $args, $selfTy] = $this->resolveValue($path, $node);
+        switch ($d->kind) {
+            case 'fn':
+                return ['const', Ty::fnDef($d, $args), null];
+            case 'const':
+                $ty = $this->lowerTy($d->syn['type'], ['params' => [], 'self' => $selfTy, 'infer' => null, 'scope' => $d->scope()]);
+                $saved = $this->scopeDef;
+                $this->scopeDef = $d->scope();
+                $op = $this->expr($d->syn['value'], $ty);
+                $this->scopeDef = $saved;
+                $t = $this->temp($ty);
+                $this->coerceInto($t, $op, $ty, $node);
+                return $this->use($t);
+            case 'struct':
+                if ($d->shape === 'unit') return $this->construct(Ty::adt($d, $args), 0, []);
+                if ($d->shape === 'tuple') return ['const', $this->ctorFnTy($d, $args), ['ctor', $d]];
+                break;
+            case 'variant':
+                $adt = Ty::adt($d->parent, $args);
+                if ($d->shape === 'unit') return $this->construct($adt, $d->index, []);
+                if ($d->shape === 'tuple') return ['const', $this->ctorFnTy($d, $args), ['ctor', $d]];
+                break;
+        }
+        throw $this->err("expected value, found {$d->kind} `{$d->name}`", $node);
+    }
+
+    private function ctorFnTy(Def $d, array $args): TyFnPtr {
+        $adt = $d->kind === 'variant' ? $d->parent : $d;
+        $ty = Ty::adt($adt, $args);
+        return Ty::fnPtr(array_map(fn($f) => $this->fieldTy($adt, $f, $args), $d->fields), $ty);
+    }
+
+    // Resolves a value path to [Def, generic args (fresh where not given), Self type].
+    private function resolveValue(array $path, array $node): array {
+        if ($path['k'] === 'QPath') throw $this->err('Qualified paths are not supported yet', $node);
+        $segs = $path['segs'];
+        $names = array_map(fn($s) => $s['name'], $segs);
+        // `Self::x` and `T::x` start at a type
+        if ($names[0] === 'Self' && $this->env['self'] !== null && count($names) > 1) {
+            if (count($names) === 2) return $this->assocValue($this->env['self'], $segs[1], $node);
+        }
+        $res = $this->r->resolvePath($names, 'values', $this->scopeDef);
+        if ($res === null) {
+            // a primitive type's associated item (`i32::max`)
+            throw $this->err('cannot find value `' . implode('::', $names) . '` in this scope', $node);
+        }
+        [$d, $rest] = $res;
+        if ($rest) {
+            if (count($rest) !== 1 || !in_array($d->kind, ['struct', 'enum', 'union', 'type'], true)) {
+                throw $this->err('cannot find `' . implode('::', $names) . '`', $node);
+            }
+            $typeSegs = array_slice($segs, 0, count($segs) - 1);
+            $ty = $this->pathTy(['k' => 'Path', 'global' => $path['global'], 'segs' => $typeSegs], $this->env, $node);
+            return $this->assocValue($ty, end($segs), $node);
+        }
+        $given = [];
+        foreach (end($segs)['args'] ?? [] as $a) {
+            if ($a['k'] === 'TypeArg') $given[] = $this->lowerTy($a['type'], $this->env);
+        }
+        if ($d->kind === 'variant') {
+            // `Enum::<T>::Variant` or `Variant::<T>`: args of the enum
+            $enumSeg = $segs[count($segs) - 2] ?? null;
+            foreach ($enumSeg['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $given[] = $this->lowerTy($a['type'], $this->env);
+            return [$d, $this->fillArgs($this->ownParams($d->parent), $given, $node), null];
+        }
+        if ($d->kind === 'struct') return [$d, $this->fillArgs($this->ownParams($d), $given, $node), null];
+        if ($d->kind === 'fn') {
+            $params = $this->allParams($d);
+            return [$d, $this->fillArgs($params, $given, $node), null];
+        }
+        return [$d, [], null];
+    }
+
+    private function fillArgs(array $params, array $given, array $node): array {
+        if ($given && count($given) !== count($params)) {
+            throw $this->err('wrong number of generic arguments: expected ' . count($params) . ', found ' . count($given), $node);
+        }
+        return $given ?: array_map(fn() => $this->inf->fresh(), $params);
+    }
+
+    // `Type::name`: an associated function or const of an inherent impl.
+    private function assocValue(Ty $ty, array $seg, array $node): array {
+        $name = $seg['name'];
+        $ty = $this->inf->shallow($ty);
+        if ($ty instanceof TyAdt && $ty->def->kind === 'enum' && isset($ty->def->values[$name])) {
+            return [$ty->def->values[$name], $ty->args, null];
+        }
+        foreach ($this->inherent[$this->headKey($ty)] ?? [] as $im) {
+            $item = $im->assoc[$name] ?? null;
+            if ($item === null) continue;
+            $implArgs = array_map(fn() => $this->inf->fresh(), $this->ownParams($im));
+            $self = $this->instImplSelf($im, $implArgs);
+            $ok = $this->inf->probe(fn() => $this->inf->unify($self, $ty));
+            if (!$ok) continue;
+            $fnArgs = [];
+            foreach ($seg['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
+            $fnArgs = $this->fillArgs($this->ownParams($item), $fnArgs, $node);
+            return [$item, [...$implArgs, ...$fnArgs], $self];
+        }
+        throw $this->err("no function or associated item named `$name` found for `" . $this->inf->deep($ty) . "`", $node);
+    }
+
+    private function instImplSelf(Def $im, array $implArgs): Ty {
+        $map = [];
+        foreach ($this->ownParams($im) as $i => $p) $map[$p->owner . ':' . $p->index] = $implArgs[$i];
+        return Ty::subst($this->implSelf[$im->id], $map);
+    }
+
+    // The substitution map for calling $d with $args (allParams order).
+    private function argMap(Def $d, array $args): array {
+        $map = [];
+        foreach ($this->allParams($d) as $i => $p) $map[$p->owner . ':' . $p->index] = $args[$i];
+        return $map;
+    }
+
+    // ---- aggregates ---------------------------------------------------------------------------
+
+    public function fieldTy(Def $adt, array $field, array $args): Ty {
+        $env = ['params' => [], 'self' => null, 'infer' => null, 'scope' => $adt->scope()];
+        foreach ($this->ownParams($adt) as $p) $env['params'][$p->name] = $p;
+        $t = $this->lowerTy($field['type'], $env);
+        $map = [];
+        foreach ($this->ownParams($adt) as $i => $p) $map[$p->owner . ':' . $p->index] = $args[$i];
+        return Ty::subst($t, $map);
+    }
+
+    private function construct(TyAdt $ty, int $variant, array $ops): array {
+        $t = $this->temp($ty);
+        $this->assign($t, ['agg', ['adt', $ty, $variant], $ops]);
+        return $this->use($t);
+    }
+
+    private function structLit(array $e, ?Ty $expect): array {
+        $names = array_map(fn($s) => $s['name'], $e['path']['segs']);
+        if ($names === ['Self'] && $this->env['self'] instanceof TyAdt) {
+            $d = $this->env['self']->def;
+            $args = $this->env['self']->args;
+        } else {
+            [$d, $args] = $this->resolveValueOrType($e['path'], $e);
+        }
+        if ($d->kind === 'variant') { $adt = $d->parent; $variant = $d->index; }
+        else { $adt = $d; $variant = 0; }
+        $ty = Ty::adt($adt, $args);
+        if ($expect !== null) $this->inf->probe(fn() => $this->inf->unify($expect, $ty));
+        $given = [];
+        foreach ($e['fields'] as $f) $given[$f['name']] = $f;
+        $ops = [];
+        foreach ($d->fields as $i => $field) {
+            $fty = $this->fieldTy($adt, $field, $args);
+            if (!isset($given[$field['name']])) {
+                if ($e['base'] === null) throw $this->err("missing field `{$field['name']}` in initializer of `{$adt->name}`", $e);
+                continue;
+            }
+            $f = $given[$field['name']];
+            $val = $f['value'] ?? ['k' => 'PathExpr', 'path' => ['k' => 'Path', 'global' => false, 'segs' => [['name' => $f['name']]]], 'l' => $e['l']];
+            $op = $this->expr($val, $fty);
+            $t = $this->temp($fty);
+            $this->coerceInto($t, $op, $fty, $val);
+            $ops[$i] = $this->use($t);
+            unset($given[$field['name']]);
+        }
+        if ($given) throw $this->err("struct `{$adt->name}` has no field named `" . array_key_first($given) . "`", $e);
+        if ($e['base'] !== null) {
+            $base = $this->placeOrTemp($e['base'], $ty);
+            $this->unifyOrFail($ty, $this->body->placeTy($base), $e['base']);
+            foreach ($d->fields as $i => $field) {
+                if (!isset($ops[$i])) $ops[$i] = $this->use($base->project('field', $i, $this->fieldTy($adt, $field, $args)));
+            }
+        }
+        ksort($ops);
+        return $this->construct($ty, $variant, array_values($ops));
+    }
+
+    private function resolveValueOrType(array $path, array $node): array {
+        $names = array_map(fn($s) => $s['name'], $path['segs']);
+        $res = $this->r->resolvePath($names, 'types', $this->scopeDef);
+        if ($res === null || $res[1]) throw $this->err('cannot find struct `' . implode('::', $names) . '` in this scope', $node);
+        $d = $res[0];
+        if ($d->kind === 'type') {
+            $ty = $this->pathTy($path, $this->env, $node);
+            if (!$ty instanceof TyAdt) throw $this->err('expected struct', $node);
+            return [$ty->def, $ty->args];
+        }
+        $given = [];
+        foreach (end($path['segs'])['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $given[] = $this->lowerTy($a['type'], $this->env);
+        $owner = $d->kind === 'variant' ? $d->parent : $d;
+        if (!in_array($owner->kind, ['struct', 'enum', 'union'], true)) throw $this->err("expected struct, found {$d->kind} `{$d->name}`", $node);
+        return [$d, $this->fillArgs($this->ownParams($owner), $given, $node)];
+    }
+
+    // ---- places ----------------------------------------------------------------------------------
+
+    // The place an lvalue expression denotes.
+    private function place(array $e): Place {
+        switch ($e['k']) {
+            case 'Paren': return $this->place($e['expr']);
+            case 'PathExpr':
+                $segs = $e['path']['segs'] ?? [];
+                if (count($segs) === 1) {
+                    $l = $this->lookupLocal($segs[0]['name']);
+                    if ($l !== null) return new Place($l);
+                }
+                break;
+            case 'Unary':
+                if ($e['op'] !== '*') break;
+                $p = $this->placeOrTemp($e['expr'], null);
+                $t = $this->inf->shallow($this->body->placeTy($p));
+                if ($t instanceof TyRef || $t instanceof TyPtr) return $p->project('deref', null, $t->inner);
+                throw $this->err('type `' . $this->inf->deep($t) . '` cannot be dereferenced', $e);
+            case 'Field':
+                $p = $this->autoderef($this->placeOrTemp($e['expr'], null));
+                $t = $this->inf->shallow($this->body->placeTy($p));
+                if ($t instanceof TyTuple && ctype_digit($e['name'])) {
+                    $i = (int)$e['name'];
+                    if (!isset($t->elems[$i])) throw $this->err("no field `$i` on type `$t`", $e);
+                    return $p->project('field', $i, $t->elems[$i]);
+                }
+                if ($t instanceof TyAdt && $t->def->kind !== 'enum') {
+                    foreach ($t->def->fields as $i => $f) {
+                        if ($f['name'] === $e['name']) return $p->project('field', $i, $this->fieldTy($t->def, $f, $t->args));
+                    }
+                }
+                if ($t instanceof TyInfer) throw $this->err('type annotations needed', $e);
+                throw $this->err("no field `{$e['name']}` on type `" . $this->inf->deep($t) . "`", $e);
+            case 'Index':
+                $p = $this->autoderef($this->placeOrTemp($e['expr'], null));
+                $t = $this->inf->shallow($this->body->placeTy($p));
+                $idx = $this->expr($e['index'], Ty::int('usize'));
+                $this->unifyOrFail(Ty::int('usize'), $this->opTy($idx), $e['index']);
+                $il = $this->temp(Ty::int('usize'));
+                $this->assign($il, ['use', $idx]);
+                if (!$t instanceof TyArray && !$t instanceof TySlice) throw $this->err('cannot index into a value of type `' . $this->inf->deep($t) . '`', $e);
+                $len = $this->temp(Ty::int('usize'));
+                $this->assign($len, ['len', $p]);
+                $ok = $this->temp(Ty::bool());
+                $this->assign($ok, ['bin', '<', ['copy', $il], ['copy', $len]]);
+                $this->assertTrue(['copy', $ok], 'index out of bounds');
+                return $p->project('index', $il->local, $t->elem);
+        }
+        $op = $this->expr($e);
+        $t = $this->temp($this->opTy($op));
+        $this->assign($t, ['use', $op]);
+        return $t;
+    }
+
+    private function placeOrTemp(array $e, ?Ty $expect): Place {
+        if (in_array($e['k'], ['PathExpr', 'Field', 'Index', 'Paren'], true) || ($e['k'] === 'Unary' && $e['op'] === '*')) {
+            if ($e['k'] !== 'PathExpr' || count($e['path']['segs'] ?? []) !== 1 || $this->lookupLocal($e['path']['segs'][0]['name']) !== null) {
+                if ($e['k'] !== 'Paren' || in_array($e['expr']['k'], ['PathExpr', 'Field', 'Index'], true)) return $this->place($e);
+            }
+        }
+        $op = $this->expr($e, $expect);
+        $t = $this->temp($expect ?? $this->opTy($op));
+        $this->coerceInto($t, $op, $this->body->placeTy($t), $e);
+        return $t;
+    }
+
+    // Follows references (field access and indexing see through them).
+    private function autoderef(Place $p): Place {
+        while (true) {
+            $t = $this->inf->shallow($this->body->placeTy($p));
+            if (!$t instanceof TyRef) return $p;
+            $p = $p->project('deref', null, $t->inner);
+        }
+    }
+
+    private function assertTrue(array $cond, string $msg): void {
+        $ok = $this->body->newBlock();
+        $fail = $this->body->newBlock();
+        $this->term(['switch', $cond, [[0, $fail]], $ok]);
+        $this->body->blocks[$fail]->term = ['panic', $msg];
+        $this->bb = $ok;
+    }
+
+    // ---- operators --------------------------------------------------------------------------------
+
+    private function binary(array $e, ?Ty $expect): array {
+        $op = $e['op'];
+        if ($op === '&&' || $op === '||') {
+            $res = $this->temp(Ty::bool());
+            $a = $this->expr($e['lhs'], Ty::bool());
+            $this->unifyOrFail(Ty::bool(), $this->opTy($a), $e['lhs']);
+            $rhsBb = $this->body->newBlock();
+            $short = $this->body->newBlock();
+            $join = $this->body->newBlock();
+            $this->term(['switch', $a, [[0, $op === '&&' ? $short : $rhsBb]], $op === '&&' ? $rhsBb : $short]);
+            $this->bb = $short;
+            $this->assign($res, ['use', ['const', Ty::bool(), $op === '||']]);
+            $this->term(['goto', $join]);
+            $this->bb = $rhsBb;
+            $b = $this->expr($e['rhs'], Ty::bool());
+            $this->unifyOrFail(Ty::bool(), $this->opTy($b), $e['rhs']);
+            $this->assign($res, ['use', $b]);
+            $this->term(['goto', $join]);
+            $this->bb = $join;
+            return ['copy', $res];
+        }
+        $cmp = in_array($op, ['==', '!=', '<', '<=', '>', '>='], true);
+        $a = $this->operandOf($this->expr($e['lhs'], $cmp ? null : $expect));
+        $at = $this->opTy($a);
+        $shift = $op === '<<' || $op === '>>';
+        $b = $this->operandOf($this->expr($e['rhs'], $shift ? null : $at));
+        $bt = $this->opTy($b);
+        return $this->binOp($op, $a, $b, $at, $bt, $e);
+    }
+
+    private function binOp(string $op, array $a, array $b, Ty $at, Ty $bt, array $e): array {
+        $cmp = in_array($op, ['==', '!=', '<', '<=', '>', '>='], true);
+        $shift = $op === '<<' || $op === '>>';
+        $sa = $this->inf->shallow($at);
+        // comparing references compares what they point to
+        if ($cmp && $sa instanceof TyRef) {
+            $sb = $this->inf->shallow($bt);
+            if ($sb instanceof TyRef) {
+                $pa = $this->opPlace($a)->project('deref', null, $sa->inner);
+                $pb = $this->opPlace($b)->project('deref', null, $sb->inner);
+                return $this->binOp($op, $this->use($pa), $this->use($pb), $sa->inner, $sb->inner, $e);
+            }
+        }
+        if (!$shift) $this->unifyOrFail($at, $bt, $e);
+        $t = $this->inf->shallow($at);
+        $scalar = $t instanceof TyInt || ($t instanceof TyInfer && $t->int) || $t instanceof TyBool || $t instanceof TyChar
+            || ($t instanceof TyInfer && !$cmp);
+        if ($t instanceof TyRef && $cmp && $this->inf->shallow($t->inner) instanceof TyStr) {
+            if ($op !== '==' && $op !== '!=') throw $this->err('Ordering strings is not supported yet', $e);
+            $res = $this->temp(Ty::bool());
+            $next = $this->body->newBlock();
+            $this->term(['call', ['intrinsic', 'str_eq'], [$a, $b], $res, $next]);
+            $this->bb = $next;
+            if ($op === '!=') { $n = $this->temp(Ty::bool()); $this->assign($n, ['un', '!', ['copy', $res]]); return ['copy', $n]; }
+            return ['copy', $res];
+        }
+        if ($t instanceof TyTuple && $t->isUnit() && $cmp) {
+            return ['const', Ty::bool(), in_array($op, ['==', '<=', '>='], true)];
+        }
+        if (!$scalar && !($t instanceof TyInfer)) {
+            if ($t instanceof TyPtr && $cmp) { /* pointer comparison */ }
+            else throw $this->err("binary operation `$op` cannot be applied to type `" . $this->inf->deep($t) . "`", $e);
+        }
+        if (!$cmp && $t instanceof TyBool && !in_array($op, ['&', '|', '^'], true)) {
+            throw $this->err("cannot apply binary operator `$op` to type `bool`", $e);
+        }
+        if ($shift) {
+            $bs = $this->inf->shallow($bt);
+            if (!($bs instanceof TyInt || ($bs instanceof TyInfer && $bs->int))) throw $this->err("no implementation for `" . $this->inf->deep($at) . " $op " . $this->inf->deep($bt) . "`", $e);
+        }
+        $res = $this->temp($cmp ? Ty::bool() : $at);
+        $this->assign($res, ['bin', $op, $a, $b]);
+        return ['copy', $res];
+    }
+
+    // An operand that is a place, or a temp holding it.
+    private function opPlace(array $op): Place {
+        if ($op[0] !== 'const') return $op[1];
+        $t = $this->temp($op[1]);
+        $this->assign($t, ['use', $op]);
+        return $t;
+    }
+
+    private function unary(array $e, ?Ty $expect): array {
+        if ($e['op'] === '*') return $this->use($this->place($e));
+        if ($e['op'] === '-' && $e['expr']['k'] === 'Lit' && $e['expr']['type'] === 'INT_LIT') {
+            $op = $this->lit($e['expr'], $expect);
+            $t = $this->inf->shallow($op[1]);
+            if ($t instanceof TyInt && !$t->signed) throw $this->err("cannot apply unary operator `-` to type `{$t->name}`", $e);
+            if ($t instanceof TyInfer) $this->pendingChecks[] = function () use ($t, $e) {
+                $d = $this->inf->deep($t, true);
+                if ($d instanceof TyInt && !$d->signed) throw $this->err("cannot apply unary operator `-` to type `{$d->name}`", $e);
+            };
+            return ['const', $op[1], -$op[2]];
+        }
+        $a = $this->expr($e['expr'], $expect);
+        $t = $this->inf->shallow($this->opTy($a));
+        if ($e['op'] === '-') {
+            if ($t instanceof TyInt && !$t->signed) throw $this->err("cannot apply unary operator `-` to type `{$t->name}`", $e);
+            if (!($t instanceof TyInt || $t instanceof TyInfer)) throw $this->err("cannot apply unary operator `-` to type `" . $this->inf->deep($t) . "`", $e);
+            if ($t instanceof TyInfer) {
+                $this->pendingChecks[] = function () use ($t, $e) {
+                    $d = $this->inf->deep($t, true);
+                    if ($d instanceof TyInt && !$d->signed) throw $this->err("cannot apply unary operator `-` to type `{$d->name}`", $e);
+                };
+            }
+        } elseif (!($t instanceof TyInt || $t instanceof TyBool || $t instanceof TyInfer)) {
+            throw $this->err("cannot apply unary operator `!` to type `" . $this->inf->deep($t) . "`", $e);
+        }
+        $res = $this->temp($t);
+        $this->assign($res, ['un', $e['op'], $a]);
+        return ['copy', $res];
+    }
+
+    private function assignExpr(array $e): array {
+        $p = $this->place($e['lhs']);
+        $pt = $this->body->placeTy($p);
+        if ($e['op'] === '=') {
+            $op = $this->expr($e['rhs'], $pt);
+            $this->checkAssignable($p, $e);
+            $this->coerceInto($p, $op, $pt, $e);
+            return $this->unit();
+        }
+        $bin = substr($e['op'], 0, -1);
+        $shift = $bin === '<<' || $bin === '>>';
+        $b = $this->operandOf($this->expr($e['rhs'], $shift ? null : $pt));
+        $this->checkAssignable($p, $e);
+        $cur = $this->temp($pt);
+        $this->assign($cur, ['use', ['copy', $p]]);
+        $res = $this->binOp($bin, ['copy', $cur], $b, $pt, $this->opTy($b), $e);
+        $this->assign($p, ['use', $res]);
+        return $this->unit();
+    }
+
+    // Assigning needs a `mut` binding or a place behind `&mut` / `*mut`.
+    private function checkAssignable(Place $p, array $e): void {
+        $ty = $this->body->locals[$p->local]->ty;
+        $deref = false;
+        foreach ($p->proj as $pr) {
+            if ($pr[0] === 'deref') {
+                $t = $this->inf->shallow($ty);
+                if ($t instanceof TyRef && !$t->mut) throw $this->err('cannot assign through a `&` reference', $e);
+                if ($t instanceof TyPtr && !$t->mut) throw $this->err('cannot assign through a `*const` pointer', $e);
+                $deref = true;
+            }
+            $ty = $pr[2];
+        }
+        if (!$deref && !$this->body->locals[$p->local]->mut) {
+            $name = $this->body->locals[$p->local]->name;
+            throw $this->err("cannot assign twice to immutable variable" . ($name ? " `$name`" : ''), $e);
+        }
+    }
+
+    private function cast(array $e): array {
+        $to = $this->lowerTy($e['type'], $this->env);
+        $a = $this->expr($e['expr'], $to instanceof TyInt ? null : null);
+        $from = $this->inf->shallow($this->opTy($a));
+        $toS = $this->inf->shallow($to);
+        if ($from instanceof TyInfer && $from->int && $toS instanceof TyInt) {
+            // an unsuffixed literal takes the cast's target type, like rustc
+            if ($a[0] === 'const') $this->inf->unify($from, $toS);
+        }
+        $from = $this->inf->shallow($this->opTy($a));
+        $ok = match (true) {
+            $toS instanceof TyInt => $from instanceof TyInt || $from instanceof TyBool || $from instanceof TyChar
+                || ($from instanceof TyInfer && $from->int) || $from instanceof TyPtr
+                || ($from instanceof TyAdt && $from->def->kind === 'enum' && $this->fieldless($from->def)),
+            $toS instanceof TyChar => $from === Ty::int('u8') || $from instanceof TyChar,
+            $toS instanceof TyBool => $from instanceof TyBool,
+            $toS instanceof TyPtr => $from instanceof TyPtr || $from instanceof TyRef || $from instanceof TyInt || $from instanceof TyFnDef,
+            $toS instanceof TyFnPtr => $from instanceof TyFnDef || $from instanceof TyFnPtr,
+            default => $this->inf->probe(fn() => $this->inf->unify($from, $toS)),
+        };
+        if (!$ok) throw $this->err('non-primitive cast: `' . $this->inf->deep($from) . '` as `' . $this->inf->deep($toS) . '`', $e);
+        $res = $this->temp($to);
+        $this->assign($res, ['cast', $a, $to]);
+        return ['copy', $res];
+    }
+
+    private function fieldless(Def $enum): bool {
+        foreach ($enum->variants as $v) if ($v->shape !== 'unit') return false;
+        return true;
+    }
+
+    // ---- control flow ----------------------------------------------------------------------------
+
+    private function boolCond(array $cond, int $then, int $else): void {
+        if ($cond['k'] === 'LetCond') {
+            $scrut = $this->placeOrTemp($cond['expr'], null);
+            $bind = $this->matchPattern($cond['pat'], $scrut, $this->body->placeTy($scrut), $else, 'move');
+            $this->applyBindings($bind);
+            $this->term(['goto', $then]);
+            return;
+        }
+        $c = $this->expr($cond, Ty::bool());
+        $this->unifyOrFail(Ty::bool(), $this->opTy($c), $cond);
+        $this->term(['switch', $c, [[0, $else]], $then]);
+    }
+
+    private function ifExpr(array $e, ?Ty $expect): array {
+        $then = $this->body->newBlock();
+        $else = $this->body->newBlock();
+        $join = $this->body->newBlock();
+        $this->scopes[] = []; // `if let` bindings live in the then-branch
+        $this->boolCond($e['cond'], $then, $else);
+        $resTy = $e['else'] !== null ? ($expect ?? $this->inf->fresh()) : Ty::unit();
+        $res = $this->temp($resTy);
+        $this->bb = $then;
+        $this->dead = false;
+        $v = $this->block($e['then'], $resTy);
+        $thenDead = $this->dead;
+        if (!$thenDead) { $this->coerceInto($res, $v, $resTy, $e['then']); $this->term(['goto', $join]); }
+        array_pop($this->scopes);
+        $this->bb = $else;
+        $this->dead = false;
+        if ($e['else'] !== null) {
+            $v = $e['else']['k'] === 'If' ? $this->ifExpr($e['else'], $resTy) : $this->block($e['else'], $resTy);
+            if (!$this->dead) $this->coerceInto($res, $v, $resTy, $e['else']);
+        } elseif (!$thenDead) {
+            // no else: the then-block must be ()
+        }
+        $elseDead = $this->dead;
+        if (!$elseDead) $this->term(['goto', $join]);
+        $this->bb = $join;
+        $this->dead = $thenDead && $elseDead;
+        if ($this->dead) return ['const', Ty::never(), null];
+        return $this->use($res);
+    }
+
+    private function whileExpr(array $e): array {
+        $head = $this->gotoNew();
+        $body = $this->body->newBlock();
+        $exit = $this->body->newBlock();
+        $this->scopes[] = [];
+        $this->boolCond($e['cond'], $body, $exit);
+        $this->bb = $body;
+        $this->loops[] = [$e['label'], $exit, $head, null];
+        $this->block($e['body'], Ty::unit());
+        array_pop($this->loops);
+        array_pop($this->scopes);
+        if (!$this->dead) $this->term(['goto', $head]);
+        $this->bb = $exit;
+        $this->dead = false;
+        return $this->unit();
+    }
+
+    private function loopExpr(array $e, ?Ty $expect): array {
+        $head = $this->gotoNew();
+        $exit = $this->body->newBlock();
+        $resTy = $expect ?? $this->inf->fresh();
+        $res = $this->temp($resTy);
+        $this->loops[] = [$e['label'], $exit, $head, $res, false];
+        $this->block($e['body'], Ty::unit());
+        $loop = array_pop($this->loops);
+        if (!$this->dead) $this->term(['goto', $head]);
+        $this->bb = $exit;
+        // a loop that is never broken out of never finishes
+        $this->dead = !$loop[4];
+        if ($this->dead) return ['const', Ty::never(), null];
+        return $this->use($res);
+    }
+
+    private function labeledBlock(array $e, ?Ty $expect): array {
+        $exit = $this->body->newBlock();
+        $resTy = $expect ?? $this->inf->fresh();
+        $res = $this->temp($resTy);
+        $this->loops[] = [$e['label'], $exit, null, $res, false, 'block'];
+        $v = $this->block($e['block'], $resTy);
+        $loop = array_pop($this->loops);
+        if (!$this->dead) { $this->coerceInto($res, $v, $resTy, $e); $this->term(['goto', $exit]); }
+        $this->bb = $exit;
+        $this->dead = $this->dead && !$loop[4];
+        return $this->use($res);
+    }
+
+    private function findLoop(?string $label, array $e, bool $continue): array {
+        for ($i = count($this->loops) - 1; $i >= 0; $i--) {
+            $l = $this->loops[$i];
+            if ($label === null && ($l[5] ?? null) === 'block') continue;
+            if ($label === null || $l[0] === $label) {
+                if ($continue && $l[2] === null) throw $this->err('`continue` pointing to a labeled block', $e);
+                return $l;
+            }
+        }
+        throw $this->err($label !== null ? "use of undeclared label `$label`" : '`' . ($continue ? 'continue' : 'break') . '` outside of a loop', $e);
+    }
+
+    private function breakExpr(array $e): array {
+        $loop = $this->findLoop($e['label'], $e, false);
+        $idx = array_search($loop, $this->loops, true);
+        if ($e['value'] !== null) {
+            if ($loop[3] === null) throw $this->err('`break` with value from a `while` loop', $e);
+            $ty = $this->body->placeTy($loop[3]);
+            $v = $this->expr($e['value'], $ty);
+            $this->coerceInto($loop[3], $v, $ty, $e);
+        } elseif ($loop[3] !== null) {
+            $ty = $this->body->placeTy($loop[3]);
+            $this->unifyOrFail($ty, Ty::unit(), $e);
+            $this->assign($loop[3], ['use', $this->unit()]);
+        }
+        $this->loops[$idx][4] = true;
+        $this->diverge(['goto', $loop[1]]);
+        return ['const', Ty::never(), null];
+    }
+
+    // `for x in a..b` / `a..=b` over integers; other iterators need traits.
+    private function forExpr(array $e): array {
+        $it = $e['iter'];
+        while ($it['k'] === 'Paren') $it = $it['expr'];
+        if ($it['k'] !== 'Range' || $it['lo'] === null || $it['hi'] === null) {
+            throw $this->err('A `for` loop over anything but an integer range is not supported by the new pipeline yet', $e);
+        }
+        $lo = $this->expr($it['lo']);
+        $ty = $this->opTy($lo);
+        $hi = $this->expr($it['hi'], $ty);
+        $this->unifyOrFail($ty, $this->opTy($hi), $it);
+        $cur = $this->temp($ty);
+        $end = $this->temp($ty);
+        $this->assign($cur, ['use', $lo]);
+        $this->assign($end, ['use', $hi]);
+        $done = $this->temp(Ty::bool());
+        if ($it['inclusive']) $this->assign($done, ['use', ['const', Ty::bool(), false]]);
+        $head = $this->gotoNew();
+        $body = $this->body->newBlock();
+        $exit = $this->body->newBlock();
+        $next = $this->body->newBlock();
+        $c = $this->temp(Ty::bool());
+        if ($it['inclusive']) {
+            // a..=b: stop after yielding b (b may be the type's maximum)
+            $le = $this->temp(Ty::bool());
+            $this->assign($le, ['bin', '<=', ['copy', $cur], ['copy', $end]]);
+            $nd = $this->temp(Ty::bool());
+            $this->assign($nd, ['un', '!', ['copy', $done]]);
+            $this->assign($c, ['bin', '&', ['copy', $le], ['copy', $nd]]);
+        } else {
+            $this->assign($c, ['bin', '<', ['copy', $cur], ['copy', $end]]);
+        }
+        $this->term(['switch', ['copy', $c], [[0, $exit]], $body]);
+        $this->bb = $body;
+        $this->scopes[] = [];
+        $x = $this->temp($ty);
+        $this->assign($x, ['use', ['copy', $cur]]);
+        // advance before the body, so `continue` needs no special case
+        if ($it['inclusive']) {
+            $eq = $this->temp(Ty::bool());
+            $this->assign($eq, ['bin', '==', ['copy', $cur], ['copy', $end]]);
+            $inc = $this->body->newBlock();
+            $after = $this->body->newBlock();
+            $this->term(['switch', ['copy', $eq], [[0, $inc]], $after]);
+            $this->bb = $after;
+            $this->assign($done, ['use', ['const', Ty::bool(), true]]);
+            $this->term(['goto', $next]);
+            $this->bb = $inc;
+        }
+        $this->assign($cur, ['bin', '+', ['copy', $cur], ['const', $ty, 1]]);
+        $this->term(['goto', $next]);
+        $this->bb = $next;
+        $this->bindIrrefutable($e['pat'], $x, $ty);
+        $this->loops[] = [$e['label'], $exit, $head, null];
+        $this->block($e['body'], Ty::unit());
+        array_pop($this->loops);
+        array_pop($this->scopes);
+        if (!$this->dead) $this->term(['goto', $head]);
+        $this->bb = $exit;
+        $this->dead = false;
+        return $this->unit();
+    }
+
+    private function matchExpr(array $e, ?Ty $expect): array {
+        $scrut = $this->placeOrTemp($e['scrutinee'], null);
+        $sty = $this->body->placeTy($scrut);
+        $resTy = $expect ?? $this->inf->fresh();
+        $res = $this->temp($resTy);
+        $join = $this->body->newBlock();
+        $allDead = true;
+        foreach ($e['arms'] as $arm) {
+            $next = $this->body->newBlock();
+            $this->scopes[] = [];
+            $this->dead = false;
+            $bind = $this->matchPattern($arm['pat'], $scrut, $sty, $next, 'move');
+            $this->applyBindings($bind);
+            if ($arm['guard'] !== null) {
+                $go = $this->body->newBlock();
+                $this->boolCond($arm['guard'], $go, $next);
+                $this->bb = $go;
+            }
+            $v = $this->expr($arm['body'], $resTy);
+            if (!$this->dead) {
+                $this->coerceInto($res, $v, $resTy, $arm['body']);
+                $this->term(['goto', $join]);
+                $allDead = false;
+            }
+            array_pop($this->scopes);
+            $this->bb = $next;
+        }
+        // no arm matched: rustc proves this cannot happen (exhaustiveness is
+        // not checked here yet)
+        $this->term(['unreachable']);
+        $this->bb = $join;
+        $this->dead = $allDead;
+        if ($allDead) return ['const', Ty::never(), null];
+        return $this->use($res);
+    }
+
+    // ---- patterns -----------------------------------------------------------------------------------
+
+    // Emits the tests of $pat against the value at $p (jumping to $fail when
+    // it does not match) and returns the bindings to make once it does:
+    // [name, local, rvalue]. $mode is the default binding mode: move, ref, mut.
+    private function matchPattern(array $pat, Place $p, Ty $ty, int $fail, string $mode): array {
+        $t = $this->inf->shallow($ty);
+        switch ($pat['k']) {
+            case 'WildPat':
+            case 'RestPat':
+                return [];
+            case 'ParenPat':
+                return $this->matchPattern($pat['pat'], $p, $ty, $fail, $mode);
+            case 'IdentPat':
+                if ($this->isPathPattern($pat)) {
+                    return $this->matchPattern(['k' => 'PathPat', 'path' => ['k' => 'Path', 'global' => false, 'segs' => [['name' => $pat['name']]]], 'l' => $pat['l'] ?? null], $p, $ty, $fail, $mode);
+                }
+                $binds = [];
+                if ($pat['sub'] !== null) $binds = $this->matchPattern($pat['sub'], $p, $ty, $fail, $mode);
+                if ($pat['ref']) $rv = ['ref', $pat['mut'], $p];
+                elseif ($mode === 'ref' || $mode === 'mut') $rv = ['ref', $mode === 'mut', $p];
+                else $rv = ['use', $this->use($p)];
+                $bty = $rv[0] === 'ref' ? Ty::ref($ty, $rv[1]) : $ty;
+                $binds[] = [$pat['name'], $this->body->newLocal($bty, $pat['name'], $pat['mut'] && !$pat['ref']), $rv];
+                return $binds;
+            case 'RefPat':
+                if (!$t instanceof TyRef) {
+                    if ($t instanceof TyInfer) { $inner = $this->inf->fresh(); $this->unifyOrFail(Ty::ref($inner, $pat['mut']), $t, $pat); $t = $this->inf->shallow($t); }
+                    else throw $this->err('mismatched types: expected `' . $this->inf->deep($t) . '`, found `&_`', $pat);
+                }
+                return $this->matchPattern($pat['pat'], $p->project('deref', null, $t->inner), $t->inner, $fail, 'move');
+        }
+        // A non-reference pattern against a reference: match through it and
+        // bind by reference (default binding modes).
+        if ($t instanceof TyRef && $pat['k'] !== 'LitPat' && $pat['k'] !== 'RangePat') {
+            $m = $t->mut && $mode !== 'ref' ? 'mut' : 'ref';
+            return $this->matchPattern($pat, $p->project('deref', null, $t->inner), $t->inner, $fail, $m);
+        }
+        switch ($pat['k']) {
+            case 'LitPat':
+                $lit = $pat['lit'];
+                $op = $lit['k'] === 'Unary' ? $this->unary($lit, $ty) : $this->lit($lit, $ty);
+                $lt = $this->opTy($op);
+                $vp = $p;
+                $vt = $ty;
+                if ($t instanceof TyRef && !($this->inf->shallow($lt) instanceof TyRef)) { $vp = $p->project('deref', null, $t->inner); $vt = $t->inner; }
+                $eq = $this->binOp('==', $this->use($vp), $op, $vt, $lt, $pat);
+                $this->branchOrFail($eq, $fail);
+                return [];
+            case 'RangePat':
+                if ($pat['lo'] !== null) {
+                    $lo = $pat['lo']['k'] === 'Unary' ? $this->unary($pat['lo'], $ty) : ($pat['lo']['k'] === 'Lit' ? $this->lit($pat['lo'], $ty) : $this->valuePath($pat['lo']['path'], $pat));
+                    $this->branchOrFail($this->binOp('>=', ['copy', $p], $lo, $ty, $this->opTy($lo), $pat), $fail);
+                }
+                if ($pat['hi'] !== null) {
+                    $hi = $pat['hi']['k'] === 'Unary' ? $this->unary($pat['hi'], $ty) : ($pat['hi']['k'] === 'Lit' ? $this->lit($pat['hi'], $ty) : $this->valuePath($pat['hi']['path'], $pat));
+                    $this->branchOrFail($this->binOp(($pat['inclusive'] ?? true) ? '<=' : '<', ['copy', $p], $hi, $ty, $this->opTy($hi), $pat), $fail);
+                }
+                return [];
+            case 'TuplePat':
+                if ($t instanceof TyInfer) {
+                    $t = Ty::tuple(array_map(fn() => $this->inf->fresh(), $pat['elems']));
+                    $this->unifyOrFail($t, $ty, $pat);
+                }
+                if (!$t instanceof TyTuple) throw $this->err('mismatched types: expected `' . $this->inf->deep($t) . '`, found tuple', $pat);
+                return $this->matchFields($pat['elems'], $p, $t->elems, $fail, $mode, $pat);
+            case 'PathPat':
+            case 'TupleStructPat':
+            case 'StructPat':
+                return $this->matchAdtPattern($pat, $p, $ty, $fail, $mode);
+            case 'OrPat':
+                $ok = $this->body->newBlock();
+                $first = null;
+                foreach ($pat['alts'] as $i => $alt) {
+                    $last = $i === count($pat['alts']) - 1;
+                    $altFail = $last ? $fail : $this->body->newBlock();
+                    $b = $this->matchPattern($alt, $p, $ty, $altFail, $mode);
+                    if ($first === null) $first = $b;
+                    else {
+                        // bind into the first alternative's locals
+                        $byName = [];
+                        foreach ($first as $fb) $byName[$fb[0]] = $fb[1];
+                        foreach ($b as $bb) {
+                            if (!isset($byName[$bb[0]])) throw $this->err("variable `{$bb[0]}` is not bound in all patterns", $pat);
+                            $this->assign(new Place($byName[$bb[0]]), $bb[2]);
+                        }
+                    }
+                    if ($i === 0) foreach ($b as $fb) $this->assign(new Place($fb[1]), $fb[2]);
+                    $this->term(['goto', $ok]);
+                    $this->bb = $altFail;
+                }
+                $this->bb = $ok;
+                return array_map(fn($fb) => [$fb[0], $fb[1], null], $first ?? []);
+        }
+        throw $this->err("The pattern {$pat['k']} is not supported by the new pipeline yet", $pat);
+    }
+
+    private function branchOrFail(array $cond, int $fail): void {
+        $ok = $this->body->newBlock();
+        $this->term(['switch', $cond, [[0, $fail]], $ok]);
+        $this->bb = $ok;
+    }
+
+    // Tuple-like element patterns (with an optional `..`) against fields.
+    private function matchFields(array $elems, Place $p, array $tys, int $fail, string $mode, array $pat): array {
+        $rest = null;
+        foreach ($elems as $i => $el) if ($el['k'] === 'RestPat') $rest = $i;
+        $n = count($tys);
+        if ($rest === null && count($elems) !== $n) throw $this->err("this pattern has " . count($elems) . " fields, but the corresponding type has $n fields", $pat);
+        $binds = [];
+        foreach ($elems as $i => $el) {
+            if ($el['k'] === 'RestPat') continue;
+            $fi = ($rest !== null && $i > $rest) ? $n - (count($elems) - $i) : $i;
+            array_push($binds, ...$this->matchPattern($el, $p->project('field', $fi, $tys[$fi]), $tys[$fi], $fail, $mode));
+        }
+        return $binds;
+    }
+
+    private function matchAdtPattern(array $pat, Place $p, Ty $ty, int $fail, string $mode): array {
+        $path = $pat['path'];
+        $names = array_map(fn($s) => $s['name'], $path['segs']);
+        if ($names[0] === 'Self' && $this->env['self'] instanceof TyAdt) {
+            $selfDef = $this->env['self']->def;
+            $d = count($names) === 1 ? $selfDef : ($selfDef->values[$names[1]] ?? null);
+            if ($d === null) throw $this->err('no variant `' . $names[1] . '`', $pat);
+        } else {
+            $res = $this->r->resolvePath($names, 'values', $this->scopeDef) ?? $this->r->resolvePath($names, 'types', $this->scopeDef);
+            if ($res === null || $res[1]) throw $this->err('cannot find `' . implode('::', $names) . '` in this scope', $pat);
+            $d = $res[0];
+        }
+        if ($d->kind === 'const') {
+            $op = $this->valuePath($path, $pat);
+            $this->branchOrFail($this->binOp('==', $this->use($p), $op, $ty, $this->opTy($op), $pat), $fail);
+            return [];
+        }
+        $adt = $d->kind === 'variant' ? $d->parent : $d;
+        if (!in_array($adt->kind, ['struct', 'enum'], true)) throw $this->err("expected struct or variant, found {$d->kind}", $pat);
+        $args = array_map(fn() => $this->inf->fresh(), $this->ownParams($adt));
+        $want = Ty::adt($adt, $args);
+        $this->unifyOrFail($ty, $want, $pat);
+        $at = $this->inf->shallow($ty);
+        $args = $at instanceof TyAdt ? $at->args : $args;
+        $vp = $p;
+        if ($d->kind === 'variant') {
+            $disc = $this->temp(Ty::int('isize'));
+            $this->assign($disc, ['discr', $p]);
+            $eq = $this->temp(Ty::bool());
+            $this->assign($eq, ['bin', '==', ['copy', $disc], ['const', Ty::int('isize'), $d->index]]);
+            $this->branchOrFail(['copy', $eq], $fail);
+            $vp = $p->project('downcast', $d->index, $want);
+        }
+        $ftys = array_map(fn($f) => $this->fieldTy($adt, $f, $args), $d->fields);
+        if ($pat['k'] === 'PathPat') {
+            if ($d->shape !== 'unit') throw $this->err("expected unit struct, unit variant or constant, found {$d->shape} variant `{$d->name}`", $pat);
+            return [];
+        }
+        if ($pat['k'] === 'TupleStructPat') {
+            if ($d->shape !== 'tuple') throw $this->err("expected tuple struct or tuple variant, found `{$d->name}`", $pat);
+            return $this->matchFields($pat['elems'], $vp, $ftys, $fail, $mode, $pat);
+        }
+        $binds = [];
+        foreach ($pat['fields'] as $fp) {
+            $idx = null;
+            foreach ($d->fields as $i => $f) if ($f['name'] === $fp['name']) $idx = $i;
+            if ($idx === null) throw $this->err("`{$d->name}` does not have a field named `{$fp['name']}`", $pat);
+            array_push($binds, ...$this->matchPattern($fp['pat'], $vp->project('field', $idx, $ftys[$idx]), $ftys[$idx], $fail, $mode));
+        }
+        return $binds;
+    }
+
+    private function applyBindings(array $binds): void {
+        foreach ($binds as [$name, $local, $rv]) {
+            if ($rv !== null) $this->assign(new Place($local), $rv);
+            $this->declare($name, $local);
+        }
+    }
+
+    // ---- calls ---------------------------------------------------------------------------------------
+
+    private function call(array $e, ?Ty $expect): array {
+        $callee = $e['callee'];
+        while ($callee['k'] === 'Paren') $callee = $callee['expr'];
+        if ($callee['k'] === 'PathExpr') {
+            $segs = $callee['path']['segs'] ?? [];
+            $isLocal = count($segs) === 1 && $this->lookupLocal($segs[0]['name']) !== null;
+            if (!$isLocal) {
+                [$d, $args] = $this->resolveValue($callee['path'], $callee);
+                if (($d->kind === 'struct' || $d->kind === 'variant') && $d->shape === 'tuple') {
+                    return $this->tupleCtor($d, $args, $e, $expect);
+                }
+                if ($d->kind === 'fn') return $this->callFn($d, $args, $e['args'], $e, $expect);
+            }
+        }
+        $f = $this->expr($callee);
+        $ft = $this->inf->shallow($this->opTy($f));
+        if ($ft instanceof TyFnDef) return $this->callFn($ft->def, $ft->args, $e['args'], $e, $expect);
+        if ($ft instanceof TyFnPtr) {
+            $ops = $this->args($e['args'], $ft->params, $e);
+            $dest = $this->temp($ft->ret);
+            $next = $this->body->newBlock();
+            $this->term(['call', ['ptr', $this->operandOf($f)], $ops, $dest, $next]);
+            $this->bb = $next;
+            return $this->use($dest);
+        }
+        throw $this->err('expected function, found `' . $this->inf->deep($ft) . '`', $e);
+    }
+
+    private function tupleCtor(Def $d, array $args, array $e, ?Ty $expect): array {
+        $adt = $d->kind === 'variant' ? $d->parent : $d;
+        $ty = Ty::adt($adt, $args);
+        if ($expect !== null) $this->inf->probe(fn() => $this->inf->unify($expect, $ty));
+        $ftys = array_map(fn($f) => $this->fieldTy($adt, $f, $args), $d->fields);
+        $ops = $this->args($e['args'], $ftys, $e);
+        return $this->construct($ty, $d->kind === 'variant' ? $d->index : 0, $ops);
+    }
+
+    // Evaluates call arguments against parameter types (coercing each).
+    private function args(array $argExprs, array $ptys, array $e): array {
+        if (count($argExprs) !== count($ptys)) {
+            throw $this->err('this function takes ' . count($ptys) . ' argument' . (count($ptys) === 1 ? '' : 's') . ' but ' . count($argExprs) . ' ' . (count($argExprs) === 1 ? 'argument was' : 'arguments were') . ' supplied', $e);
+        }
+        $ops = [];
+        foreach ($argExprs as $i => $a) {
+            $op = $this->expr($a, $ptys[$i]);
+            $t = $this->temp($ptys[$i]);
+            $this->coerceInto($t, $op, $ptys[$i], $a);
+            $ops[] = $this->use($t);
+        }
+        return $ops;
+    }
+
+    private function callFn(Def $d, array $args, array $argExprs, array $e, ?Ty $expect, ?array $selfOp = null): array {
+        if ($d->syn['body'] === null && $d->parent?->kind !== 'trait' && !$this->isIntrinsic($d)) {
+            throw $this->err("The function `{$d->name}` has no body", $e);
+        }
+        $sig = $this->sig($d);
+        $map = $this->argMap($d, $args);
+        $ptys = array_map(fn($t) => Ty::subst($t, $map), $sig['params']);
+        $ret = Ty::subst($sig['ret'], $map);
+        if ($expect !== null) $this->inf->probe(fn() => $this->inf->unify($expect, $ret));
+        if ($selfOp !== null) {
+            $rest = $this->args($argExprs, array_slice($ptys, 1), $e);
+            $ops = [$selfOp, ...$rest];
+        } else {
+            $ops = $this->args($argExprs, $ptys, $e);
+        }
+        $dest = $this->temp($ret);
+        $next = $this->body->newBlock();
+        $callee = $this->isIntrinsic($d) ? ['intrinsic', $d->name] : ['fn', $d, $args];
+        $this->term(['call', $callee, $ops, $dest, $next]);
+        $this->bb = $next;
+        if ($this->inf->shallow($ret) instanceof TyNever) {
+            $this->dead = true;
+            return ['const', Ty::never(), null];
+        }
+        return $this->use($dest);
+    }
+
+    // Functions of the prelude declared `extern "rust-intrinsic"`.
+    private function isIntrinsic(Def $d): bool {
+        return $d->syn['body'] === null && $d->parent?->kind === 'mod' && $d->parent === $this->r->prelude;
+    }
+
+    private function methodCall(array $e, ?Ty $expect): array {
+        $recv = $this->placeOrTemp($e['recv'], null);
+        $rt = $this->inf->shallow($this->body->placeTy($recv));
+        if ($rt instanceof TyInfer) throw $this->err('type annotations needed', $e);
+        // autoderef: T, *T, **T ...
+        $p = $recv;
+        $t = $rt;
+        while (true) {
+            $found = $this->findMethod($t, $e['name']);
+            if ($found !== null) break;
+            if ($t instanceof TyRef) {
+                $p = $p->project('deref', null, $t->inner);
+                $t = $this->inf->shallow($t->inner);
+                continue;
+            }
+            throw $this->err("no method named `{$e['name']}` found for `" . $this->inf->deep($rt) . "` in the current scope", $e);
+        }
+        [$fn, $implArgs, $self] = $found;
+        $this->unifyOrFail($self, $t, $e);
+        $fnArgs = [];
+        foreach ($e['targs'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
+        $fnArgs = $this->fillArgs($this->ownParams($fn), $fnArgs, $e);
+        $sig = $this->sig($fn);
+        // adjust the receiver to what the method takes
+        switch ($sig['self']) {
+            case 'value':
+                $selfOp = $this->use($p);
+                break;
+            case 'ref':
+            case 'mut':
+                $mut = $sig['self'] === 'mut';
+                if ($mut) $this->checkBorrowMut($p, $e);
+                $r = $this->temp(Ty::ref($t, $mut));
+                $this->assign($r, ['ref', $mut, $p]);
+                $selfOp = ['copy', $r];
+                if ($mut) $selfOp = ['move', $r];
+                break;
+            default:
+                throw $this->err("`{$e['name']}` is an associated function, not a method", $e);
+        }
+        return $this->callFn($fn, [...$implArgs, ...$fnArgs], $e['args'], $e, $expect, $selfOp);
+    }
+
+    // A `&mut` borrow needs a `mut` binding or a place behind `&mut`.
+    private function checkBorrowMut(Place $p, array $e): void {
+        $ty = $this->body->locals[$p->local]->ty;
+        foreach ($p->proj as $pr) {
+            if ($pr[0] === 'deref') {
+                $t = $this->inf->shallow($ty);
+                if ($t instanceof TyRef && !$t->mut) throw $this->err('cannot borrow data in a `&` reference as mutable', $e);
+                return;
+            }
+            $ty = $pr[2];
+        }
+        if (!$this->body->locals[$p->local]->mut) {
+            $name = $this->body->locals[$p->local]->name;
+            throw $this->err('cannot borrow' . ($name ? " `$name`" : '') . ' as mutable, as it is not declared as mutable', $e);
+        }
+    }
+
+    // A method on the type in an inherent impl: [fn Def, impl args, impl self type].
+    private function findMethod(Ty $t, string $name): ?array {
+        foreach ($this->inherent[$this->headKey($t)] ?? [] as $im) {
+            $fn = $im->assoc[$name] ?? null;
+            if ($fn === null || $fn->kind !== 'fn') continue;
+            $implArgs = array_map(fn() => $this->inf->fresh(), $this->ownParams($im));
+            $self = $this->instImplSelf($im, $implArgs);
+            if ($this->inf->probe(fn() => $this->inf->unify($self, $t))) return [$fn, $implArgs, $self];
+        }
+        return null;
+    }
+
+    // ---- macros ---------------------------------------------------------------------------------------
+
+    private function macro(array $mac, array $node, ?Ty $expect = null): array {
+        $name = end($mac['path']);
+        $toks = $this->tokensOf($this->fn);
+        $inner = array_slice($toks, $mac['args']['from'] + 1, $mac['args']['to'] - $mac['args']['from'] - 1);
+        switch ($name) {
+            case 'println':
+            case 'print':
+            case 'eprintln':
+            case 'eprint':
+                $this->printMacro($inner, str_ends_with($name, 'ln'), str_starts_with($name, 'e'), $node);
+                return $this->unit();
+            case 'panic':
+            case 'unreachable':
+            case 'todo':
+            case 'unimplemented':
+                if ($inner) $this->formatArgs($inner, $node); // evaluated for their errors
+                $this->diverge(['panic', $name]);
+                return ['const', Ty::never(), null];
+            case 'assert':
+                $args = $this->splitArgs($inner);
+                $c = $this->expr($this->parseExpr($args[0], $node), Ty::bool());
+                $this->unifyOrFail(Ty::bool(), $this->opTy($c), $node);
+                $this->assertTrue($c, 'assertion failed');
+                return $this->unit();
+            case 'assert_eq':
+            case 'assert_ne':
+                $args = $this->splitArgs($inner);
+                $a = $this->operandOf($this->expr($this->parseExpr($args[0], $node)));
+                $b = $this->operandOf($this->expr($this->parseExpr($args[1], $node), $this->opTy($a)));
+                $eq = $this->binOp($name === 'assert_eq' ? '==' : '!=', $a, $b, $this->opTy($a), $this->opTy($b), $node);
+                $this->assertTrue($eq, 'assertion failed');
+                return $this->unit();
+        }
+        throw $this->err("Unknown macro `$name!`", $node);
+    }
+
+    // Splits macro argument tokens at top-level commas.
+    private function splitArgs(array $toks): array {
+        $out = [[]];
+        $depth = 0;
+        foreach ($toks as $t) {
+            if (in_array($t->type, ['LPAREN', 'LBRACKET', 'LBRACE'], true)) $depth++;
+            elseif (in_array($t->type, ['RPAREN', 'RBRACKET', 'RBRACE'], true)) $depth--;
+            if ($t->type === 'COMMA' && $depth === 0) { $out[] = []; continue; }
+            $out[count($out) - 1][] = $t;
+        }
+        if (end($out) === []) array_pop($out);
+        return $out;
+    }
+
+    private function parseExpr(array $toks, array $node): array {
+        $p = new SynParser([...$toks, new Token('EOF', null, 0, 0)]);
+        $e = $p->expr();
+        if (!$p->atEnd()) throw $this->err('Unexpected tokens in macro argument', $node);
+        return $e;
+    }
+
+    // format_args!: the pieces of the format string and the argument operands,
+    // evaluated in order. Returns [[piece or [operand, spec]], ...].
+    private function formatArgs(array $toks, array $node): array {
+        $args = $this->splitArgs($toks);
+        if (!$args) return [];
+        $fmt = array_shift($args);
+        if (count($fmt) !== 1 || $fmt[0]->type !== 'STR_LIT') throw $this->err('format argument must be a string literal', $node);
+        $s = $fmt[0]->value;
+        $ops = [];
+        foreach ($args as $a) $ops[] = $this->operandOf($this->expr($this->parseExpr($a, $node)));
+        $pieces = [];
+        $lit = '';
+        $next = 0;
+        $n = strlen($s);
+        for ($i = 0; $i < $n; $i++) {
+            $c = $s[$i];
+            if ($c === '{' && ($s[$i + 1] ?? '') === '{') { $lit .= '{'; $i++; continue; }
+            if ($c === '}' && ($s[$i + 1] ?? '') === '}') { $lit .= '}'; $i++; continue; }
+            if ($c !== '{') { $lit .= $c; continue; }
+            $close = strpos($s, '}', $i);
+            if ($close === false) throw $this->err('invalid format string: expected `}`', $node);
+            $spec = substr($s, $i + 1, $close - $i - 1);
+            $i = $close;
+            [$arg, $fmtSpec] = array_pad(explode(':', $spec, 2), 2, '');
+            if ($arg === '') {
+                $op = $ops[$next++] ?? throw $this->err('format string references a missing argument', $node);
+            } elseif (ctype_digit($arg)) {
+                $op = $ops[(int)$arg] ?? throw $this->err('invalid reference to positional argument', $node);
+            } else {
+                $l = $this->lookupLocal($arg);
+                if ($l === null) throw $this->err("cannot find value `$arg` in this scope", $node);
+                $op = $this->operandOf($this->use(new Place($l)));
+            }
+            if ($lit !== '') { $pieces[] = $lit; $lit = ''; }
+            $pieces[] = [$op, $fmtSpec];
+        }
+        if ($lit !== '') $pieces[] = $lit;
+        if ($next < count($ops) && !preg_match('/\{\d/', $s)) throw $this->err('argument never used', $node);
+        return $pieces;
+    }
+
+    private function printMacro(array $toks, bool $newline, bool $stderr, array $node): void {
+        $pieces = $toks ? $this->formatArgs($toks, $node) : [];
+        if ($newline) $pieces[] = "\n";
+        $fd = $stderr ? 2 : 1;
+        foreach ($pieces as $piece) {
+            if (is_string($piece)) {
+                $this->intrinsic('print_str', [['const', Ty::int('i32'), $fd], ['const', Ty::ref(Ty::str()), $piece]]);
+                continue;
+            }
+            [$op, $spec] = $piece;
+            $this->printValue($op, $fd, $node, $spec);
+        }
+    }
+
+    private function printValue(array $op, int $fd, array $node, string $spec): void {
+        $t = $this->inf->deep($this->opTy($op), true);
+        $fdOp = ['const', Ty::int('i32'), $fd];
+        if ($t instanceof TyRef) {
+            $inner = $this->inf->shallow($t->inner);
+            if ($inner instanceof TyStr) {
+                if ($spec === '?') { $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), '"']]); }
+                $this->intrinsic('print_str', [$fdOp, $op]);
+                if ($spec === '?') { $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), '"']]); }
+                return;
+            }
+            $this->printValue($this->use($this->opPlace($op)->project('deref', null, $t->inner)), $fd, $node, $spec);
+            return;
+        }
+        if ($t instanceof TyInt) {
+            $wide = Ty::int($t->signed ? 'i64' : 'u64');
+            $w = $this->temp($wide);
+            $this->assign($w, ['cast', $op, $wide]);
+            $this->intrinsic($t->signed ? 'print_i64' : 'print_u64', [$fdOp, ['copy', $w]]);
+            return;
+        }
+        if ($t instanceof TyBool) { $this->intrinsic('print_bool', [$fdOp, $op]); return; }
+        if ($t instanceof TyChar) {
+            if ($spec === '?') $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), "'"]]);
+            $this->intrinsic('print_char', [$fdOp, $op]);
+            if ($spec === '?') $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), "'"]]);
+            return;
+        }
+        if ($t instanceof TyTuple && $t->isUnit() && $spec === '?') { $this->intrinsic('print_str', [$fdOp, ['const', Ty::ref(Ty::str()), '()']]); return; }
+        throw $this->err("`$t` doesn't implement `std::fmt::" . ($spec === '?' ? 'Debug' : 'Display') . "` (not supported by the new pipeline yet)", $node);
+    }
+
+    private function intrinsic(string $name, array $ops): void {
+        $next = $this->body->newBlock();
+        $this->term(['call', ['intrinsic', $name], $ops, $this->temp(Ty::unit()), $next]);
+        $this->bb = $next;
+    }
+}

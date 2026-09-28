@@ -53,6 +53,19 @@ if [ "${1:-}" = "--all" ]; then
     (cd "$dest" && php tools/core-macro-oracle.php) || status=1
     echo; echo "== random programs vs rustc"
     (cd "$dest" && php tools/diff-fuzz.php 150 21) || status=1
+    echo; echo "== new pipeline (src/Middle) on the suite"
+    (cd "$dest" && php tools/np-parity.php | head -n 1; php tools/np-parity.php >/dev/null) || status=1
+    exit $status
+fi
+
+# wsl bash tests/run-wsl.sh --np [--update|-v] [pattern]: the new pipeline on
+# the suite; --update records the passing tests in tests/np-baseline.json.
+if [ "${1:-}" = "--np" ]; then
+    shift
+    sync
+    status=0
+    (cd "$dest" && php tools/np-parity.php "$@") || status=1
+    [ -f "$dest/tests/np-baseline.json" ] && cp "$dest/tests/np-baseline.json" "$src/tests/"
     exit $status
 fi
 
