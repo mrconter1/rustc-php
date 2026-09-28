@@ -31,6 +31,15 @@ if [ "${1:-}" = "--core" ]; then
     exit $status
 fi
 
+# wsl bash tests/run-wsl.sh --oracle [-v] [pattern ...]: compare the suite
+# against real rustc (see tools/rustc-oracle.php).
+if [ "${1:-}" = "--oracle" ]; then
+    shift
+    sync
+    cd "$dest"
+    exec php tools/rustc-oracle.php "$@"
+fi
+
 watch=0
 args=()
 for a in "$@"; do

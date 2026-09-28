@@ -73,6 +73,7 @@ require_once $src_dir . '/CodeGen/CodeGen.php';
 require_once $src_dir . '/Elf.php';
 require_once $src_dir . '/AstPrinter.php';
 require_once __DIR__ . '/ExprFuzz.php';
+require_once __DIR__ . '/TestHeader.php';
 
 // Fixed seed so a failure reproduces; raise the count to search harder.
 const FUZZ_NAME  = 'fuzz/expressions';
@@ -326,31 +327,6 @@ function runWorkers(int $jobs, array $files): array {
     }
     @unlink($list);
     return $results;
-}
-
-function parseHeader(string $file): array {
-    $lines  = file($file);
-    $header = [];
-    foreach ($lines as $line) {
-        $line = trim($line);
-        if (!str_starts_with($line, '//')) break;
-        if (preg_match('/^\/\/\s*exit:\s*(\d+)/', $line, $m)) {
-            $header['exit'] = $m[1];
-        }
-        if (preg_match('/^\/\/\s*error:\s*(.+)/', $line, $m)) {
-            $header['error'] = trim($m[1]);
-        }
-        if (preg_match('/^\/\/\s*stdout:\s*(.*)/', $line, $m)) {
-            $header['stdout'][] = $m[1];
-        }
-        if (preg_match('/^\/\/\s*timeout:\s*(\d+)/', $line, $m)) {
-            $header['timeout'] = (int)$m[1];
-        }
-        if (preg_match('/^\/\/\s*expect_timeout\b/', $line)) {
-            $header['expect_timeout'] = true;
-        }
-    }
-    return $header;
 }
 
 function compileInProcess(string $file, string $binary): ?string {

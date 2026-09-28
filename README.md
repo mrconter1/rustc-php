@@ -133,6 +133,16 @@ Test cases live in `tests/cases/` organized into `fundamentals/valid/`, `fundame
 // error: Use of moved value
 ```
 
+### Checking the tests against real rustc
+
+The expected results in the test headers are only as good as our reading of Rust. `tools/rustc-oracle.php` checks them against rustc 1.74.0: tests that expect a result are compiled and run with rustc and must match their header, and tests that expect a compile error must be rejected by rustc too.
+
+```
+wsl bash tests/run-wsl.sh --oracle [-v] [pattern ...]
+```
+
+It needs rustc 1.74.0 in WSL (`curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.74.0`). A DISAGREE fails the run; tests rustc rejects outright are listed as "not Rust", since they use something only this compiler accepts. Results are cached by content hash in `~/.cache/rustc-php-oracle`, so a rerun only compiles what changed (a cold run is about 30 seconds).
+
 ## Progress towards compiling `core`
 
 The long-term target is Rust's own `core` library, pinned to release 1.74.0 (a release mrustc also compiles, so there is a reference to compare with). The harness runs every `core` source file through each compiler stage and reports how many get through:
