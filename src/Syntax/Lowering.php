@@ -18,6 +18,9 @@ class Lowering {
     private ?string $return_type = null; // of the function being lowered, for `?`
     private array $tokens = [];
     private array $tuple_structs = []; // name => field count, for `S(a, b)`
+    private array $assoc_consts = [];  // type => [name => top-level const name]
+    private array $extra_consts = [];  // ConstItemNodes made from associated consts
+    private ?string $self_type = null; // inside an impl, for `Self::X`
 
     public function __construct(array $extra_struct_names = [], array $extra_enum_names = []) {
         $this->struct_names = $extra_struct_names;
@@ -35,6 +38,7 @@ class Lowering {
             if ($item['k'] === 'Struct' && !empty($item['tuple'])) $this->tuple_structs[$item['name']] = count($item['tuple']);
             if ($item['k'] === 'Enum') $this->enum_names[] = $item['name'];
         }
+        $this->collectAssocConsts($file['items']);
         $b = ['functions' => [], 'structs' => [], 'impls' => [], 'enums' => [], 'mods' => [], 'uses' => [],
               'traits' => [], 'consts' => [], 'statics' => []];
         foreach ($file['items'] as $item) {
@@ -105,7 +109,7 @@ class Lowering {
             }
         }
         return new ProgramNode($b['functions'], $b['structs'], $b['impls'], $b['enums'], $b['mods'], $b['uses'],
-                               $b['traits'], $b['consts'], $b['statics']);
+                               $b['traits'], [...$b['consts'], ...$this->extra_consts], $b['statics']);
     }
 
     private function usePaths(array $tree, array $prefix, int $l): array {
@@ -153,11 +157,34 @@ class Lowering {
                                 $this->typeParamNames($fn['generics']), $is_pub, null, $this->typeBounds($fn['generics']));
     }
 
+    // Associated consts of inherent impls (`impl T { const X: i32 = 1; }`)
+    // become top-level consts named T__X; `T::X` and `Self::X` refer to them.
+    private function collectAssocConsts(array $items): void {
+        foreach ($items as $item) {
+            if ($item['k'] !== 'Impl' || $item['trait'] !== null || $item['generics']) continue;
+            $self = $this->type($item['self']);
+            foreach ($item['items'] as $m) {
+                if ($m['k'] === 'Const') $this->assoc_consts[$self][$m['name']] = "{$self}__{$m['name']}";
+            }
+        }
+    }
+
     private function impl(array $impl): ImplNode {
         $functions = [];
-        foreach ($impl['items'] as $m) {
-            if ($m['k'] !== 'Fn') throw self::unsupported('An impl item other than fn', $impl['l']);
-            $functions[] = $this->fn($m, ($m['vis'] ?? null) !== null);
+        $saved_self = $this->self_type;
+        $this->self_type = $this->type($impl['self']);
+        try {
+            foreach ($impl['items'] as $m) {
+                if ($m['k'] === 'Const' && isset($this->assoc_consts[$this->self_type][$m['name']])) {
+                    $this->extra_consts[] = new ConstItemNode($this->assoc_consts[$this->self_type][$m['name']],
+                        $this->type($m['type']), $this->expr($m['value']), $m['l']);
+                    continue;
+                }
+                if ($m['k'] !== 'Fn') throw self::unsupported('An impl item other than fn', $impl['l']);
+                $functions[] = $this->fn($m, ($m['vis'] ?? null) !== null);
+            }
+        } finally {
+            $this->self_type = $saved_self;
         }
         $trait = null;
         if ($impl['trait'] !== null) {
@@ -538,6 +565,11 @@ class Lowering {
         if (count($segs) === 2) {
             [$a, $b] = $segs;
             if (isset($b['args'])) throw self::unsupported('Generic arguments here', $l);
+            // T::X / Self::X for an associated const
+            $owner = $a['name'] === 'Self' ? $this->self_type : $a['name'];
+            if (!$called && !isset($a['args']) && isset($this->assoc_consts[$owner][$b['name']])) {
+                return new IdentNode($this->assoc_consts[$owner][$b['name']], $l);
+            }
             $enum = $a['name'];
             if (isset($a['args'])) {
                 if (!in_array($enum, ['Option', 'Result'], true)) throw self::unsupported('Generic arguments here', $l);
