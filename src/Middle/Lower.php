@@ -620,7 +620,7 @@ final class Lower {
     }
 
     private function boundsOfAny(Ty $t): array {
-        if ($t instanceof TyParam) return $this->boundsOf($t);
+        if ($t instanceof TyParam) return [...$this->boundsOf($t), ...$this->fnWhereBounds($t)];
         if ($t instanceof TyProj) return $this->boundsOfProj($t);
         return $this->boundsOfOpaqueOrDyn($t);
     }
@@ -1510,6 +1510,7 @@ final class Lower {
                 $this->assertTrue(['copy', $ok], 'index out of bounds');
                 return $p->project('index', $il->local, $t->elem);
         }
+        $this->wantMut = false; // not a place: IndexMut does not reach inside
         $op = $this->expr($e);
         $t = $this->temp($this->opTy($op));
         $this->assign($t, ['use', $op]);
@@ -1526,6 +1527,7 @@ final class Lower {
                 if ($e['k'] !== 'Paren' || in_array($e['expr']['k'], ['PathExpr', 'Field', 'Index'], true)) return $this->place($e);
             }
         }
+        $this->wantMut = false; // not a place: IndexMut does not reach inside
         $op = $this->expr($e, $expect);
         $t = $this->temp($expect ?? $this->opTy($op));
         $this->coerceInto($t, $op, $this->body->placeTy($t), $e);
@@ -2579,16 +2581,32 @@ final class Lower {
         return $d->parent === $this->r->prelude || in_array('rustc_intrinsic', $d->syn['attr_names'] ?? [], true);
     }
 
+    // Method call resolution the way rustc probes: for each autoderef step U
+    // of the receiver, first a method whose receiver type is U itself (a
+    // `self` method of U, or a `&self` / `&mut self` method when U is a
+    // reference), then with U auto-referenced (&U, then &mut U). Inherent
+    // methods before trait methods at every probe.
     private function methodCall(array $e, ?Ty $expect): array {
         $recv = $this->placeOrTemp($e['recv'], null);
         $rt = $this->inf->shallow($this->body->placeTy($recv));
         if ($rt instanceof TyInfer) throw $this->err('type annotations needed', $e);
-        // autoderef: T, *T, **T ...
         $p = $recv;
         $t = $rt;
-        while (true) {
-            $found = $this->findMethod($t, $e['name']);
-            if ($found !== null) break;
+        $found = null;
+        for ($steps = 0; $steps < 16; $steps++) {
+            // by value
+            $found = $this->findMethod($t, $e['name'], ['value']);
+            if ($found !== null) { $adj = 'value'; break; }
+            if ($t instanceof TyRef) {
+                $inner = $this->inf->shallow($t->inner);
+                $found = $this->findMethod($inner, $e['name'], $t->mut ? ['mut', 'ref'] : ['ref']);
+                if ($found !== null) { $adj = 'reborrow'; break; }
+            }
+            // auto-referenced
+            $found = $this->findMethod($t, $e['name'], ['ref']);
+            if ($found !== null) { $adj = 'ref'; break; }
+            $found = $this->findMethod($t, $e['name'], ['mut']);
+            if ($found !== null) { $adj = 'mut'; break; }
             $step = $this->derefStep($p, $t, $e);
             if ($step !== null) {
                 [$p, $t] = $step;
@@ -2605,30 +2623,37 @@ final class Lower {
                 $t = $st;
                 continue;
             }
+            break;
+        }
+        if ($found === null) {
             throw $this->err("no method named `{$e['name']}` found for `" . $this->inf->deep($rt) . "` in the current scope", $e);
         }
         [$fn, $implArgs, $self] = $found;
-        $this->unifyOrFail($self, $t, $e);
         $fnArgs = [];
         foreach ($e['targs'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
         $fnArgs = $this->fillArgs($this->ownParams($fn), $fnArgs, $e);
         $sig = $this->sig($fn);
-        // adjust the receiver to what the method takes
-        switch ($sig['self']) {
+        switch ($adj) {
             case 'value':
+                $this->unifyOrFail($self, $t, $e);
                 $selfOp = $this->use($p);
                 break;
-            case 'ref':
-            case 'mut':
+            case 'reborrow':
+                // U = &X / &mut X passed to a `&self` / `&mut self` method of X:
+                // a reborrow (`&mut *f`), so `f` stays usable
+                $this->unifyOrFail($self, $t->inner, $e);
                 $mut = $sig['self'] === 'mut';
+                $r = $this->temp(Ty::ref($t->inner, $mut));
+                $this->assign($r, ['ref', $mut, $p->project('deref', null, $t->inner)]);
+                $selfOp = [$mut ? 'move' : 'copy', $r];
+                break;
+            default:
+                $this->unifyOrFail($self, $t, $e);
+                $mut = $adj === 'mut';
                 if ($mut) $this->checkBorrowMut($p, $e);
                 $r = $this->temp(Ty::ref($t, $mut));
                 $this->assign($r, ['ref', $mut, $p]);
-                $selfOp = ['copy', $r];
-                if ($mut) $selfOp = ['move', $r];
-                break;
-            default:
-                throw $this->err("`{$e['name']}` is an associated function, not a method", $e);
+                $selfOp = [$mut ? 'move' : 'copy', $r];
         }
         return $this->callFn($fn, [...$implArgs, ...$fnArgs], $e['args'], $e, $expect, $selfOp);
     }
@@ -2654,10 +2679,11 @@ final class Lower {
     // arguments before the fn's own ones, the Self type it takes]. Inherent
     // impls first, then trait impls (or a trait's default method), and for a
     // type parameter the traits it is bounded by.
-    private function findMethod(Ty $t, string $name): ?array {
+    private function findMethod(Ty $t, string $name, ?array $kinds = null): ?array {
+        $ok = fn(Def $fn) => $kinds === null || in_array($this->sig($fn)['self'], $kinds, true);
         foreach ($this->inherent[$this->headKey($t)] ?? [] as $im) {
             $fn = $im->assoc[$name] ?? null;
-            if ($fn === null || $fn->kind !== 'fn') continue;
+            if ($fn === null || $fn->kind !== 'fn' || !$ok($fn)) continue;
             $implArgs = array_map(fn() => $this->inf->fresh(), $this->ownParams($im));
             $self = $this->instImplSelf($im, $implArgs);
             if ($this->inf->probe(fn() => $this->inf->unify($self, $t))) return [$fn, $implArgs, $self];
@@ -2665,11 +2691,12 @@ final class Lower {
         if ($t instanceof TyParam || $t instanceof TyOpaque || $t instanceof TyDyn || $t instanceof TyProj) {
             foreach ($this->boundsOfAny($t) as [$tr, $targs]) {
                 $fn = $tr->assoc[$name] ?? null;
-                if ($fn !== null && $fn->kind === 'fn') return [$fn, [$t, ...$targs], $t];
+                if ($fn !== null && $fn->kind === 'fn' && $ok($fn)) return [$fn, [$t, ...$targs], $t];
             }
             return null;
         }
         foreach ($this->traitsByMethod[$name] ?? [] as $tr) {
+            if (!$ok($tr->assoc[$name])) continue;
             $targs = array_map(fn() => $this->inf->fresh(), $this->ownParams($tr));
             $sel = $this->selectImpl($tr, $t, $targs, $this->inf);
             if ($sel === null) continue;
@@ -2783,13 +2810,13 @@ final class Lower {
             $env = $this->envFor($owner);
             $g = $owner->syn['generics'][$p->index] ?? null;
             foreach ($g['bounds'] ?? [] as $b) {
-                if ($b['k'] === 'TraitBound') $paths[] = [$b['path'], $env, $owner->syn];
+                if ($b['k'] === 'TraitBound' && !$b['maybe']) $paths[] = [$b['path'], $env, $owner->syn];
             }
             foreach ($owner->syn['where'] ?? [] as $w) {
                 if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) !== 1
                     || $w['type']['path']['segs'][0]['name'] !== $p->name) continue;
                 foreach ($w['bounds'] as $b) {
-                    if ($b['k'] === 'TraitBound') $paths[] = [$b['path'], $env, $owner->syn];
+                    if ($b['k'] === 'TraitBound' && !$b['maybe']) $paths[] = [$b['path'], $env, $owner->syn];
                 }
             }
         }
@@ -2827,6 +2854,43 @@ final class Lower {
         return $this->boundsCache[$p->key] = $full;
     }
 
+    // Bounds on a parameter from the where clauses of the function being
+    // lowered when the parameter belongs to its impl or trait
+    // (`impl<T, E> Result<T, E> { fn expect(..) where E: Debug }`).
+    private array $fnWhereCache = [];
+
+    private function fnWhereBounds(TyParam $p): array {
+        if (!isset($this->fn) || $p->owner === $this->fn->id) return [];
+        $key = $this->fn->id . '|' . $p->key;
+        if (isset($this->fnWhereCache[$key])) return $this->fnWhereCache[$key];
+        $this->fnWhereCache[$key] = [];
+        $out = [];
+        $env = $this->envFor($this->fn);
+        foreach ($this->fn->syn['where'] ?? [] as $w) {
+            if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) !== 1
+                || $w['type']['path']['segs'][0]['name'] !== $p->name) continue;
+            if (($env['params'][$p->name] ?? null) !== $p) continue;
+            foreach ($w['bounds'] as $b) {
+                if ($b['k'] !== 'TraitBound' || $b['maybe']) continue;
+                $tr = $this->traitRef($b['path'], $env, $this->fn->syn);
+                if ($tr !== null) $out[] = $tr;
+            }
+        }
+        return $this->fnWhereCache[$key] = $out;
+    }
+
+    // Is the parameter declared `?Sized` (in its list or a where clause)?
+    private function maybeUnsized(TyParam $p): bool {
+        $owner = $this->r->all[$p->owner];
+        foreach ($owner->syn['generics'][$p->index]['bounds'] ?? [] as $b) if (($b['maybe'] ?? false)) return true;
+        foreach ($owner->syn['where'] ?? [] as $w) {
+            if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) !== 1
+                || $w['type']['path']['segs'][0]['name'] !== $p->name) continue;
+            foreach ($w['bounds'] as $b) if (($b['maybe'] ?? false)) return true;
+        }
+        return false;
+    }
+
     // Just the trait a bound path names (no arguments lowered).
     private function traitDefOf(array $path, array $env): ?Def {
         if ($path['k'] !== 'Path') return null;
@@ -2843,6 +2907,7 @@ final class Lower {
         if ($builtin !== null) return $builtin;
         if ($t instanceof TyParam) {
             foreach ($this->boundsOf($t) as [$tr]) if ($tr === $trait) return true;
+            foreach ($this->fnWhereBounds($t) as [$tr]) if ($tr === $trait) return true;
             return false;
         }
         if ($t instanceof TyOpaque || $t instanceof TyDyn || $t instanceof TyProj) {
@@ -2860,13 +2925,18 @@ final class Lower {
         if (in_array('auto', $trait->syn['quals'] ?? [], true)) return true; // Send, Sync, Unpin, Freeze, ...
         switch ($lang) {
             case 'sized':
-                if ($t instanceof TyParam) return null; // from its bounds (?Sized opts out)
+                // type parameters are Sized unless declared `?Sized` (Self in a trait is not)
+                if ($t instanceof TyParam) return $t->index === -1 ? null : !$this->maybeUnsized($t);
+                if ($t instanceof TyProj || $t instanceof TyOpaque) return true;
                 return !($t instanceof TyStr || $t instanceof TySlice || $t instanceof TyDyn);
             case 'pointee_sized': case 'meta_sized': case 'destruct': case 'pointee_trait': case 'discriminant_kind':
             case 'tuple_trait':
-                return $lang === 'tuple_trait' ? ($t instanceof TyTuple || $t instanceof TyParam ? null : false) : true;
+                if ($lang !== 'tuple_trait') return true;
+                return $t instanceof TyTuple ? true : ($t instanceof TyParam ? null : false);
             case 'fn': case 'fn_mut': case 'fn_once':
                 if ($t instanceof TyClosure || $t instanceof TyFnDef || $t instanceof TyFnPtr) return true;
+                // &F and &mut F call F
+                if ($t instanceof TyRef) return $this->implements($t->inner, $trait, [], $inf) ? true : null;
                 return null;
             case 'copy': case 'clone':
                 // primitives, shared references, raw pointers, fn items and
