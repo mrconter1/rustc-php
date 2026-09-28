@@ -95,7 +95,12 @@ final class Lower {
         if ($res === null || $res[1] || $res[0]->kind !== 'trait') return null;
         $args = [];
         $eqs = [];
-        foreach (end($path['segs'])['args'] ?? [] as $a) {
+        $last = end($path['segs']);
+        if (isset($last['fn_args'])) {
+            $args[] = Ty::tuple(array_map(fn($t) => $this->lowerTy($t, $env), $last['fn_args']['inputs']));
+            $eqs['Output'] = $last['fn_args']['output'] !== null ? $this->lowerTy($last['fn_args']['output'], $env) : Ty::unit();
+        }
+        foreach ($last['args'] ?? [] as $a) {
             if ($a['k'] === 'TypeArg') $args[] = $this->lowerTy($a['type'], $env);
             if ($a['k'] === 'AssocEq') $eqs[$a['name']] = $this->lowerTy($a['type'], $env);
         }
@@ -659,11 +664,30 @@ final class Lower {
                 }
             }
         }
+        return $this->withSupertraits($out, $p);
+    }
+
+    // Adds the supertraits of each bound [trait, args, eqs] on $self, with
+    // the trait's Self and parameters replaced (`F: Fn<A>` gives
+    // `F: FnMut<A>`, `F: FnOnce<A>`), and `Name = T` bindings moved to the
+    // supertrait that declares `Name` (`F: FnMut(A) -> R` gives
+    // `<F as FnOnce<(A,)>>::Output = R`).
+    private function withSupertraits(array $out, Ty $self): array {
         for ($i = 0; $i < count($out); $i++) {
-            foreach ($out[$i][0]->syn['bounds'] ?? [] as $b) {
-                if ($b['k'] !== 'TraitBound') continue;
-                $sup = $this->traitRef($b['path'], $this->envFor($out[$i][0]), $out[$i][0]->syn);
-                if ($sup !== null && !in_array($sup[0], array_column($out, 0), true)) $out[] = $sup;
+            [$tr, $targs] = $out[$i];
+            $eqs = $out[$i][2] ?? [];
+            $map = [$tr->id . ':-1' => $self];
+            foreach ($this->ownParams($tr) as $k => $prm) if (isset($targs[$k])) $map[$prm->owner . ':' . $prm->index] = $targs[$k];
+            foreach ($tr->syn['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound' || ($b['maybe'] ?? false)) continue;
+                $sup = $this->traitRef($b['path'], $this->envFor($tr), $tr->syn);
+                if ($sup === null || in_array($sup[0], array_column($out, 0), true)) continue;
+                $sargs = array_map(fn($a) => Ty::subst($a, $map), $sup[1]);
+                $seqs = array_map(fn($a) => Ty::subst($a, $map), $sup[2] ?? []);
+                foreach ($eqs as $name => $ty) {
+                    if (($sup[0]->assoc[$name] ?? null)?->kind === 'type') $seqs[$name] ??= $ty;
+                }
+                $out[] = [$sup[0], $sargs, $seqs];
             }
         }
         return $out;
@@ -674,15 +698,7 @@ final class Lower {
     private function boundsOfOpaqueOrDyn(Ty $t): array {
         if ($t instanceof TyOpaque) $out = array_values(array_filter($this->opaqueBounds($t), 'is_int', ARRAY_FILTER_USE_KEY));
         else $out = [[$t->trait, $t->args, $t->eqs]];
-        for ($i = 0; $i < count($out); $i++) {
-            $tr = $out[$i][0];
-            foreach ($tr->syn['bounds'] ?? [] as $b) {
-                if ($b['k'] !== 'TraitBound') continue;
-                $sup = $this->traitRef($b['path'], $this->envFor($tr), $tr->syn);
-                if ($sup !== null && !in_array($sup[0], array_column($out, 0), true)) $out[] = $sup;
-            }
-        }
-        return $out;
+        return $this->withSupertraits($out, $t);
     }
 
     // Resolves every inference variable in the body, defaulting integer
@@ -878,6 +894,7 @@ final class Lower {
             }
         }
         if ($got instanceof TyFnDef && $w instanceof TyFnPtr) return ['cast', $op, $w];
+        if ($got instanceof TyClosure && $w instanceof TyFnPtr) return ['cast', $op, $w]; // non-capturing closures
         // &T to &dyn Trait (T: Trait), also for raw pointers
         if (($w instanceof TyRef || $w instanceof TyPtr) && ($got instanceof TyRef || $got instanceof TyPtr)
             && ($wi = $this->inf->shallow($w->inner)) instanceof TyDyn && !($this->inf->shallow($got->inner) instanceof TyDyn)) {
@@ -2747,6 +2764,8 @@ final class Lower {
     private function normalizeInner(TyProj $p, Infer $inf): Ty {
         $self = $inf->shallow($p->self);
         if ($self instanceof TyInfer) return $p;
+        $builtin = $this->builtinProjection($p, $self, $inf);
+        if ($builtin !== null) return $builtin;
         if ($self instanceof TyParam || $self instanceof TyOpaque || $self instanceof TyDyn) {
             foreach ($self instanceof TyParam ? $this->boundsOf($self) : $this->boundsOfOpaqueOrDyn($self) as $bound) {
                 if ($bound[0] === $p->trait && isset($bound[2][$p->name])) return $bound[2][$p->name];
@@ -2774,6 +2793,35 @@ final class Lower {
             return $this->normalizeDeep(Ty::subst($ty, [$p->trait->id . ':-1' => $self]), $inf);
         }
         return $p;
+    }
+
+    // Projections the compiler answers itself: the Output of the Fn traits
+    // (closures, fn items and pointers, Fn(..) -> R bounds) and pointer
+    // metadata (`()` for sized types, `usize` for slices and str).
+    private function builtinProjection(TyProj $p, Ty $self, Infer $inf): ?Ty {
+        $lang = $p->trait->syn['lang'] ?? null;
+        if (in_array($lang, ['fn_once', 'fn_mut', 'fn'], true) && $p->name === 'Output') {
+            if ($self instanceof TyRef) return $this->normalize(Ty::proj($p->trait, $self->inner, $p->args, 'Output'), $inf);
+            if ($self instanceof TyClosure && isset($this->closureSigs[$self->def->id])) return $this->closureSigs[$self->def->id]['ret'];
+            if ($self instanceof TyFnPtr) return $self->ret;
+            if ($self instanceof TyFnDef) {
+                $sig = $this->sig($self->def);
+                return Ty::subst($sig['ret'], $this->argMap($self->def, $self->args));
+            }
+            if ($self instanceof TyParam || $self instanceof TyOpaque || $self instanceof TyProj) {
+                foreach ($this->boundsOfAny($self) as $b) {
+                    if (in_array($b[0]->syn['lang'] ?? null, ['fn_once', 'fn_mut', 'fn'], true) && isset($b[2]['Output'])) return $b[2]['Output'];
+                }
+            }
+            return null;
+        }
+        if ($lang === 'pointee_trait' && $p->name === 'Metadata') {
+            if ($self instanceof TySlice || $self instanceof TyStr) return Ty::int('usize');
+            if ($self instanceof TyDyn) return null;
+            if ($self instanceof TyParam) return $self->index === -1 || $this->maybeUnsized($self) ? null : Ty::unit();
+            return Ty::unit();
+        }
+        return null;
     }
 
     public function normalizeDeep(Ty $t, Infer $inf): Ty {
@@ -2842,16 +2890,7 @@ final class Lower {
             $tr = $this->traitRef($path, $env, $node);
             if ($tr !== null) $full[] = $tr;
         }
-        for ($i = 0; $i < count($full); $i++) {
-            $tr = $full[$i][0];
-            $tenv = $this->envFor($tr);
-            foreach ($tr->syn['bounds'] ?? [] as $b) {
-                if ($b['k'] !== 'TraitBound') continue;
-                $sup = $this->traitRef($b['path'], $tenv, $tr->syn);
-                if ($sup !== null && !in_array($sup[0], array_column($full, 0), true)) $full[] = $sup;
-            }
-        }
-        return $this->boundsCache[$p->key] = $full;
+        return $this->boundsCache[$p->key] = $this->withSupertraits($full, $p);
     }
 
     // Bounds on a parameter from the where clauses of the function being
