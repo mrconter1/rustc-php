@@ -33,8 +33,12 @@ class Token {
     const FAT_ARROW = 'FAT_ARROW'; // =>
 
     // Literals
-    const INT_LIT = 'INT_LIT';
-    const STR_LIT = 'STR_LIT';
+    const INT_LIT      = 'INT_LIT';      // value: int, or text beyond PHP's int range; b'a' is INT_LIT u8
+    const FLOAT_LIT    = 'FLOAT_LIT';    // value: float
+    const STR_LIT      = 'STR_LIT';      // value: the string, escapes resolved
+    const BYTE_STR_LIT = 'BYTE_STR_LIT'; // b"..." / br"..."
+    const CHAR_LIT     = 'CHAR_LIT';     // value: the character as UTF-8
+    const LIFETIME     = 'LIFETIME';     // 'a, 'static, loop labels; value includes the quote
 
     // Identifier and macro
     const IDENT = 'IDENT';
@@ -77,6 +81,17 @@ class Token {
     const OR    = 'OR';    // ||
     const AMP   = 'AMP';   // &
     const PIPE  = 'PIPE';  // |
+    const CARET      = 'CARET';      // ^
+    const TILDE      = 'TILDE';      // ~
+    const PERCENT_EQ = 'PERCENT_EQ'; // %=
+    const CARET_EQ   = 'CARET_EQ';   // ^=
+    const AMP_EQ     = 'AMP_EQ';     // &=
+    const PIPE_EQ    = 'PIPE_EQ';    // |=
+    const DOTDOTEQ   = 'DOTDOTEQ';   // ..=
+    const DOTDOTDOT  = 'DOTDOTDOT';  // ...
+    const DOLLAR     = 'DOLLAR';     // $
+    const QUESTION   = 'QUESTION';   // ?
+    const AT         = 'AT';         // @
 
     // End of file
     const EOF = 'EOF';
@@ -85,6 +100,7 @@ class Token {
     public mixed  $value;
     public int    $line;
     public int    $column;
+    public ?string $suffix = null; // literal suffix: 10u8 -> 'u8', 1.5f32 -> 'f32'
 
     public function __construct(string $type, mixed $value, int $line, int $column = 1) {
         $this->type   = $type;

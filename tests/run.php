@@ -75,10 +75,24 @@ require_once $src_dir . '/AstPrinter.php';
 require_once __DIR__ . '/ExprFuzz.php';
 require_once __DIR__ . '/TestHeader.php';
 
+require_once __DIR__ . '/LexerCases.php';
+
 // Fixed seed so a failure reproduces; raise the count to search harder.
-const FUZZ_NAME  = 'fuzz/expressions';
 const FUZZ_SEED  = 1;
 const FUZZ_COUNT = 3000;
+
+// Tests that are code rather than .rs files; run in the main process.
+function builtinTests(): array {
+    return [
+        'fuzz/expressions' => fn() => (new ExprFuzz(FUZZ_SEED))->run(FUZZ_COUNT),
+        'lexer/cases'      => fn() => LexerCases::run(),
+    ];
+}
+
+function builtinSelected(string $name, bool $all_selected, array $patterns, bool $only_failed, array $last): bool {
+    if ($only_failed) return in_array($name, $last, true);
+    return $all_selected || (bool)array_filter($patterns, fn($p) => str_contains($name, $p));
+}
 
 if ($worker !== null) {
     // Worker: run our share of the files and report one JSON line per test.
@@ -103,10 +117,17 @@ foreach ($it as $f) {
 sort($files);
 
 $all_selected = !$patterns && !$only_failed;
+$last = [];
+$builtins = [];
 if ($only_failed) {
     $last  = file_exists(LAST_FAILED) ? file(LAST_FAILED, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) : [];
     $files = array_values(array_filter($files, fn($f) => in_array(testName($f, $cases_dir), $last, true)));
-    if (!$files && !in_array(FUZZ_NAME, $last, true)) {
+}
+foreach (builtinTests() as $name => $run) {
+    if (builtinSelected($name, $all_selected, $patterns, $only_failed, $last)) $builtins[$name] = $run;
+}
+if ($only_failed) {
+    if (!$files && !$builtins) {
         echo "No failures recorded from the last run.\n";
         exit(0);
     }
@@ -118,7 +139,7 @@ if ($patterns) {
         }
         return false;
     }));
-    if (!$files && !array_filter($patterns, fn($p) => str_contains(FUZZ_NAME, $p))) {
+    if (!$files && !$builtins) {
         echo "No tests match: " . implode(', ', $patterns) . "\n";
         exit(1);
     }
@@ -140,14 +161,14 @@ if (!$files) {
     $results = runWorkers($jobs, $files);
 }
 
-// The expression fuzzer is one more test, run here rather than in a worker.
-$run_fuzz = $only_failed
-    ? in_array(FUZZ_NAME, $last, true)
-    : $all_selected || array_filter($patterns, fn($p) => str_contains(FUZZ_NAME, $p));
-if ($run_fuzz) {
+foreach ($builtins as $name => $run) {
     $t = hrtime(true);
-    $r = (new ExprFuzz(FUZZ_SEED))->run(FUZZ_COUNT);
-    $results[] = ['name' => FUZZ_NAME, 'status' => $r === true ? 'pass' : 'fail',
+    try {
+        $r = $run();
+    } catch (Throwable $e) {
+        $r = $e->getMessage();
+    }
+    $results[] = ['name' => $name, 'status' => $r === true ? 'pass' : 'fail',
                   'reason' => $r === true ? null : $r, 'ms' => (hrtime(true) - $t) / 1e6];
 }
 
