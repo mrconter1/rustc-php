@@ -89,6 +89,30 @@ function oursRun(string $program, string $work): array {
 class ProgramGen {
     private array $vars = [];
 
+    // Fixed helpers every program may use: a struct with a method and an
+    // Option-returning function, so those code paths are compared too.
+    private const PRELUDE = <<<'RS'
+struct Pt {
+    x: i32,
+    y: i32,
+}
+
+impl Pt {
+    fn mix(&self, k: i32) -> i32 {
+        (self.x * 3 + self.y * k) % 10007
+    }
+}
+
+fn pick(v: i32) -> Option<i32> {
+    if v % 3 == 0 {
+        None
+    } else {
+        Some(v % 101)
+    }
+}
+
+RS;
+
     public function program(): string {
         $fns = [];
         $nfn = mt_rand(1, 3);
@@ -97,11 +121,15 @@ class ProgramGen {
         $calls = [];
         for ($k = 0; $k < mt_rand(2, 4); $k++) {
             $fn = 'f' . mt_rand(0, $nfn - 1);
-            $calls[] = "    println!(\"{}\", $fn(" . mt_rand(-40, 40) . ", " . mt_rand(-40, 40) . "));\n";
+            $x = mt_rand(-40, 40);
+            $y = mt_rand(-40, 40);
+            $calls[] = mt_rand(0, 3) === 0
+                ? "    println!(\"{}\", $fn($x, $y) < $fn($y, $x));\n"   // bools print as true/false
+                : "    println!(\"{}\", $fn($x, $y));\n";
         }
         $main .= implode('', $calls);
         $main .= "}\n";
-        return implode("\n", $fns) . "\n" . $main;
+        return self::PRELUDE . implode("\n", $fns) . "\n" . $main;
     }
 
     // fn fN(a: i32, b: i32) -> i32, which may call earlier functions.
@@ -115,6 +143,30 @@ class ProgramGen {
     }
 
     private function statement(int $depth, int $fn_index): string {
+        $mutable = array_values(array_filter($this->vars, fn($v) => $v[0] === 'v'));
+        $target = $mutable ? $mutable[mt_rand(0, count($mutable) - 1)] : null;
+        switch ($target === null ? 0 : mt_rand(0, 7)) {
+            case 3:
+                // for loop over a range
+                $k = 'k' . count($this->vars);
+                return "    for $k in 0.." . mt_rand(1, 5) . " {\n        $target = (($target + $k * "
+                     . $this->expr(1, $fn_index) . ") % 10007);\n    }\n";
+            case 4:
+                // match on an integer
+                $s = $this->expr(1, $fn_index);
+                return "    $target = match ($s % 4 + 4) % 4 {\n        0 => " . $this->expr($depth, $fn_index)
+                     . ",\n        1 => " . $this->expr($depth, $fn_index) . ",\n        2 | 3 => "
+                     . $this->expr(1, $fn_index) . ",\n        _ => 0,\n    };\n";
+            case 5:
+                // a struct and a method call
+                return "    let p" . count($this->vars) . " = Pt { x: " . $this->expr(1, $fn_index) . ", y: "
+                     . $this->expr(1, $fn_index) . " };\n    $target = p" . count($this->vars) . ".mix("
+                     . mt_rand(-9, 9) . ");\n";
+            case 6:
+                // Option and match on it
+                return "    $target = match pick(" . $this->expr(1, $fn_index) . ") {\n        Some(q) => (q * 2) % 10007,\n"
+                     . "        None => " . mt_rand(-9, 9) . ",\n    };\n";
+        }
         switch (mt_rand(0, 2)) {
             case 0:
                 $v = 'v' . count($this->vars);

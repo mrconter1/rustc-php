@@ -657,6 +657,19 @@ class CodeGen {
             if ($stmt instanceof ExprStmtNode) {
                 $this->collectMatchSlotsFromExpr($stmt->expr);
             }
+            // A match can also be an assigned or printed value
+            // (`v = match x { .. };`, found by tools/diff-fuzz.php).
+            if ($stmt instanceof AssignNode || $stmt instanceof CompoundAssignNode
+                || $stmt instanceof FieldAssignNode || $stmt instanceof DerefAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof IndexAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->index);
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof PrintlnNode) {
+                foreach ($stmt->parts as $part) if (!is_string($part)) $this->collectMatchSlotsFromExpr($part);
+            }
         }
     }
 
@@ -791,6 +804,20 @@ class CodeGen {
             if ($stmt instanceof MatchNode) $this->registerMatchSlot($stmt);
             if ($stmt instanceof ReturnNode && $stmt->value !== null) $this->collectMatchSlotsFromExpr($stmt->value);
             if ($stmt instanceof ExprStmtNode) $this->collectMatchSlotsFromExpr($stmt->expr);
+            // Values of assignments and printed values can hold a match too
+            // (`v = match x { .. };` crashed code generation; found by
+            // tools/diff-fuzz.php).
+            if ($stmt instanceof AssignNode || $stmt instanceof CompoundAssignNode
+                || $stmt instanceof FieldAssignNode || $stmt instanceof DerefAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof IndexAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->index);
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof PrintlnNode) {
+                foreach ($stmt->parts as $part) if (!is_string($part)) $this->collectMatchSlotsFromExpr($part);
+            }
             if ($stmt instanceof IfNode) {
                 $this->collectMatchSlotsFromExpr($stmt->condition);
                 $this->collectMatchSlotsFromStmts($stmt->then_body);
