@@ -65,6 +65,10 @@ if [ "${1:-}" = "--all" ]; then
     if [ -f "$dest/corpus/rust-1.74.0/core/src/lib.rs" ]; then
         (cd "$dest" && php tools/core-check.php | sed -n '1p;/REGRESSED/p') || status=1
     fi
+    echo; echo "== new pipeline generating code for core's non-generic functions"
+    if [ -f "$dest/corpus/rust-1.74.0/core/src/lib.rs" ]; then
+        (cd "$dest" && php tools/core-codegen.php | sed -n '1p;/REGRESSED/p') || status=1
+    fi
     echo; echo "== programs against the real core, vs rustc"
     if [ -f "$dest/corpus/rust-1.74.0/core/src/lib.rs" ]; then
         (cd "$dest" && php tools/core-programs.php) || status=1

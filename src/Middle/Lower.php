@@ -3706,6 +3706,12 @@ final class Lower {
         return $this->vtableCache[$trait->id] = $out;
     }
 
+    // A function with no generic parameters anywhere (its impl's, its trait's
+    // Self included): one instance, which code can be generated for alone.
+    public function isMonomorphic(Def $d): bool {
+        return $d->kind === 'fn' && !$this->allParams($d) && ($d->syn['body'] ?? null) !== null;
+    }
+
     public function langItem(string $name): ?Def {
         return $this->r->langItems[$name] ?? null;
     }

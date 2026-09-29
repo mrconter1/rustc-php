@@ -48,7 +48,7 @@ final class Pipeline {
         }
         foreach ($r->errors as $where => $msgs) $errors[$where] = $msgs[0] . (count($msgs) > 1 ? ' (+' . (count($msgs) - 1) . ' more)' : '');
         $lower->lowerAll($errors);
-        return ['errors' => $errors, 'bodies' => $lower->checked, 'items' => $lower->itemsChecked, 'defs' => count($r->all)];
+        return ['errors' => $errors, 'bodies' => $lower->checked, 'items' => $lower->itemsChecked, 'defs' => count($r->all), 'lower' => $lower];
     }
 
     // Everything up to lowering: [Resolver, Lower].

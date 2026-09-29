@@ -90,6 +90,29 @@ final class Backend {
         return $a->finish($base);
     }
 
+    // Code generation for many functions at once, each failure recorded
+    // instead of stopping (tools/core-codegen.php): [instances generated,
+    // [instance => error]]. The code is not meant to run.
+    public function survey(array $roots): array {
+        foreach ($roots as $d) $this->instance($d, []);
+        $ok = 0;
+        $failed = [];
+        while ($this->queue || $this->glueQueue || $this->ctorQueue || $this->vtableQueue) {
+            try {
+                if ($this->vtableQueue) { [$dyn, $ct, $label] = array_shift($this->vtableQueue); $this->vtable($dyn, $ct, $label); continue; }
+                if ($this->ctorQueue) { [$d, $ft, $label] = array_shift($this->ctorQueue); $this->ctorShim($d, $ft, $label); continue; }
+                if (!$this->queue) { [$t, $label] = array_shift($this->glueQueue); $this->dropGlue($t, $label); continue; }
+                [$def, $args, $label] = array_shift($this->queue);
+                $this->fn($def, $args, $label);
+                $ok++;
+            } catch (RuntimeException $e) {
+                $inst = isset($def) ? ($def->path() ?: $def->name) . ($args ? '<' . implode(', ', array_map(fn($t) => $t->display(), $args)) . '>' : '') : '?';
+                $failed[$inst] = $e->getMessage();
+            }
+        }
+        return [$ok, $failed];
+    }
+
     // The label of a function instance, queued for code generation.
     private function instance(Def $d, array $args): int {
         $key = $d->id . '<' . implode(',', array_map(fn($t) => $t->key, $args)) . '>';
