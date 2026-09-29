@@ -11,6 +11,7 @@
     "floats",
     "format_options",
     "formatting",
+    "int128",
     "int_methods",
     "iter_adapters",
     "iter_more",

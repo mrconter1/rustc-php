@@ -142,7 +142,8 @@ final class Backend {
     public function layout(Ty $t): Layout {
         if (isset($this->layouts[$t->key])) return $this->layouts[$t->key];
         $l = match (true) {
-            $t instanceof TyInt => $t->bits > 64 ? throw new RustError("`{$t->name}` is not supported by the new pipeline yet") : new Layout(intdiv($t->bits, 8), intdiv($t->bits, 8)),
+            // i128 / u128: two words, aligned to 8 (rustc before 1.77 on x86-64)
+            $t instanceof TyInt => $t->bits === 128 ? new Layout(16, 8) : new Layout(intdiv($t->bits, 8), intdiv($t->bits, 8)),
             $t instanceof TyBool => new Layout(1, 1),
             $t instanceof TyFloat => new Layout(intdiv($t->bits, 8), intdiv($t->bits, 8)),
             $t instanceof TyChar => new Layout(4, 4),
@@ -235,7 +236,7 @@ final class Backend {
 
     // Held in a register: integers, bool, char, thin pointers.
     private function isScalar(Ty $t): bool {
-        return $t instanceof TyInt || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyFnPtr
+        return ($t instanceof TyInt && $t->bits <= 64) || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyFnPtr
             || (($t instanceof TyRef || $t instanceof TyPtr) && !$this->isUnsized($t->inner));
     }
 
@@ -339,6 +340,7 @@ final class Backend {
             if ($v instanceof Ty) $v = $this->ty($v)->value; // a const generic parameter
             if (is_array($v) && $v[0] === 'ctor') { $a->movLabel($reg, $this->ctorFor($v[1], $t)); return; }
             if (is_array($v) && $v[0] === 'bytes') { $a->movLabel($reg, $this->str($v[1])); return; }
+            if (is_array($v) && $v[0] === 'big') { $a->movImm($reg, $v[1]); return; }
             if ($t instanceof TyFloat) { $a->movImm($reg, self::floatBits((float)$v, $t->bits)); return; }
             $a->movImm($reg, is_bool($v) ? (int)$v : (int)$v);
             return;
@@ -355,6 +357,13 @@ final class Backend {
         $a = $this->a;
         $lay = $this->layout($t);
         if ($lay->size === 0) return;
+        if ($op[0] === 'const' && $this->is128($t)) {
+            $this->load128($op);
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX);
+            $a->store(Asm::RDI, 8, Asm::RDX);
+            return;
+        }
         if ($op[0] === 'const') {
             if ($t instanceof TyRef && $t->inner instanceof TyStr) {
                 $a->movLabel(Asm::RAX, $this->str($op[2]));
@@ -686,6 +695,10 @@ final class Backend {
         $this->addr($place);
         $a->push(Asm::RAX);
         $a->push(Asm::RAX); // keeps rsp 16-aligned; [rsp] is the destination
+        if ($this->wideRvalue($rv, $t)) {
+            $a->addImm(Asm::RSP, 16);
+            return;
+        }
         switch ($rv[0]) {
             case 'use':
                 $this->copyTo($rv[1], $t);
@@ -1126,6 +1139,399 @@ final class Backend {
         if (!$double) { $a->movImm(Asm::RCX, 0xFFFFFFFF); $a->and(Asm::RAX, Asm::RCX); }
     }
 
+    // ---- 128-bit integers: RAX = low word, RDX = high word ----------------------------------------
+
+    private function is128(Ty $t): bool {
+        return $t instanceof TyInt && $t->bits === 128;
+    }
+
+    // An integer operand into RDX:RAX, sign- or zero-extended from narrower types.
+    private function load128(array $op): void {
+        $a = $this->a;
+        $t = $this->opTy($op);
+        if ($op[0] === 'const') {
+            $v = $op[2];
+            if ($v instanceof Ty) $v = $this->ty($v)->value;
+            [$lo, $hi] = is_array($v) ? [$v[1], $v[2]] : [(int)$v, (int)$v < 0 ? -1 : 0];
+            $a->movImm(Asm::RAX, $lo);
+            $a->movImm(Asm::RDX, $hi);
+            return;
+        }
+        if (!$this->is128($t)) {
+            $this->load($op);
+            $a->movRR(Asm::RDX, Asm::RAX);
+            if ($this->signed($t)) { $a->movImm(Asm::RCX, 63); $a->shiftCl(7, Asm::RDX); }
+            else $a->movImm(Asm::RDX, 0);
+            return;
+        }
+        $this->addr($op[1]);
+        $a->load(Asm::RDX, Asm::RAX, 8);
+        $a->load(Asm::RAX, Asm::RAX, 0);
+    }
+
+    // RDX:RAX into the destination at [rsp].
+    private function store128(): void {
+        $a = $this->a;
+        $a->load(Asm::RDI, Asm::RSP, 0);
+        $a->store(Asm::RDI, 0, Asm::RAX);
+        $a->store(Asm::RDI, 8, Asm::RDX);
+    }
+
+    // Rvalues involving 128-bit integers; false if there are none. The
+    // destination's address is at [rsp].
+    private function wideRvalue(array $rv, Ty $t): bool {
+        $a = $this->a;
+        if ($rv[0] === 'cast') {
+            $from = $this->opTy($rv[1]);
+            if (!$this->is128($from) && !$this->is128($t)) return false;
+            if ($from instanceof TyFloat || $t instanceof TyFloat) throw new RustError("the cast `$from as $t` is not supported by the new pipeline yet");
+            $this->load128($rv[1]);
+            if ($this->is128($t)) $this->store128();
+            else { $a->load(Asm::RDI, Asm::RSP, 0); $a->store(Asm::RDI, 0, Asm::RAX, $this->layout($t)->size); }
+            return true;
+        }
+        if ($rv[0] === 'un' && $this->is128($t)) {
+            $this->load128($rv[2]);
+            $a->not(Asm::RAX);
+            $a->not(Asm::RDX);
+            if ($rv[1] === '-') {
+                $a->movImm(Asm::RCX, 1);
+                $a->add(Asm::RAX, Asm::RCX);
+                $a->movImm(Asm::RCX, 0);
+                $a->adc(Asm::RDX, Asm::RCX);
+            }
+            $this->store128();
+            return true;
+        }
+        if ($rv[0] !== 'bin') return false;
+        $ot = $this->opTy($rv[2]);
+        if (!$this->is128($ot)) return false;
+        $this->wideBinary($rv[1], $rv[2], $rv[3], $ot);
+        if (in_array($rv[1], ['==', '!=', '<', '<=', '>', '>='], true)) {
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX, 1);
+        } else {
+            $this->store128();
+        }
+        return true;
+    }
+
+    // x op y for 128-bit x: RDX:RAX (a comparison: RAX = 0 / 1).
+    private function wideBinary(string $op, array $x, array $y, TyInt $t, bool $check = true): void {
+        $a = $this->a;
+        $signed = $t->signed;
+        if ($op === '<<' || $op === '>>') {
+            $this->load($y);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->load128($x);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::RCX);
+            $a->cmpImm(Asm::RCX, 128);
+            $this->panicIf(Asm::AE, 'attempt to shift ' . ($op === '<<' ? 'left' : 'right') . ' with overflow');
+            $this->shift128($op === '<<', $signed);
+            return;
+        }
+        $this->load128($y);
+        $a->push(Asm::RDX);
+        $a->push(Asm::RAX);
+        $this->load128($x);
+        $a->pop(Asm::RCX);                      // y low
+        $a->pop(Asm::R8);                       // y high
+        switch ($op) {
+            case '+':
+                $a->add(Asm::RAX, Asm::RCX);
+                $a->adc(Asm::RDX, Asm::R8);
+                if ($check) $this->panicIf($signed ? Asm::O : Asm::B, 'attempt to add with overflow');
+                return;
+            case '-':
+                $a->sub(Asm::RAX, Asm::RCX);
+                $a->sbb(Asm::RDX, Asm::R8);
+                if ($check) $this->panicIf($signed ? Asm::O : Asm::B, 'attempt to subtract with overflow');
+                return;
+            case '&': $a->and(Asm::RAX, Asm::RCX); $a->and(Asm::RDX, Asm::R8); return;
+            case '|': $a->or(Asm::RAX, Asm::RCX); $a->or(Asm::RDX, Asm::R8); return;
+            case '^': $a->xor(Asm::RAX, Asm::RCX); $a->xor(Asm::RDX, Asm::R8); return;
+            case '==':
+            case '!=':
+                $a->xor(Asm::RAX, Asm::RCX);
+                $a->xor(Asm::RDX, Asm::R8);
+                $a->or(Asm::RAX, Asm::RDX);
+                $a->setcc($op === '==' ? Asm::E : Asm::NE, Asm::RAX);
+                return;
+            case '<': case '<=': case '>': case '>=':
+                // the high words decide unless equal; then the low words, unsigned
+                $low = ['<' => Asm::B, '<=' => Asm::BE, '>' => Asm::A, '>=' => Asm::AE][$op];
+                $high = $signed ? ['<' => Asm::L, '<=' => Asm::L, '>' => Asm::G, '>=' => Asm::G][$op]
+                    : ['<' => Asm::B, '<=' => Asm::B, '>' => Asm::A, '>=' => Asm::A][$op];
+                $differ = $a->label();
+                $done = $a->label();
+                $a->cmp(Asm::RDX, Asm::R8);
+                $a->jcc(Asm::NE, $differ);
+                $a->cmp(Asm::RAX, Asm::RCX);
+                $a->setcc($low, Asm::RAX);
+                $a->jmp($done);
+                $a->bind($differ);
+                $a->setcc($high, Asm::RAX);
+                $a->bind($done);
+                return;
+            case '*':
+                if ($check) $this->mul128($signed); else $this->mulWrap128();
+                return;
+            case '/':
+            case '%':
+                $this->divmod128($signed, $op === '%');
+                return;
+        }
+        throw new RustError("`$op` on `$t` is not supported by the new pipeline yet");
+    }
+
+    // RDX:RAX shifted by CL (< 128).
+    private function shift128(bool $left, bool $signed): void {
+        $a = $this->a;
+        $big = $a->label();
+        $done = $a->label();
+        $a->cmpImm(Asm::RCX, 64);
+        $a->jcc(Asm::AE, $big);
+        $a->test(Asm::RCX, Asm::RCX);
+        $a->jcc(Asm::E, $done);
+        // 0 < c < 64: the bits crossing between the words
+        $a->movRR(Asm::R9, Asm::RCX);
+        $a->movImm(Asm::R10, 64);
+        $a->sub(Asm::R10, Asm::R9);             // 64 - c
+        if ($left) {
+            $a->movRR(Asm::R8, Asm::RAX);
+            $a->shiftCl(4, Asm::RDX);
+            $a->shiftCl(4, Asm::RAX);
+            $a->movRR(Asm::RCX, Asm::R10);
+            $a->shiftCl(5, Asm::R8);
+            $a->or(Asm::RDX, Asm::R8);
+        } else {
+            $a->movRR(Asm::R8, Asm::RDX);
+            $a->shiftCl($signed ? 7 : 5, Asm::RDX);
+            $a->shiftCl(5, Asm::RAX);
+            $a->movRR(Asm::RCX, Asm::R10);
+            $a->shiftCl(4, Asm::R8);
+            $a->or(Asm::RAX, Asm::R8);
+        }
+        $a->jmp($done);
+        $a->bind($big);
+        $a->subImm(Asm::RCX, 64);
+        if ($left) {
+            $a->shiftCl(4, Asm::RAX);
+            $a->movRR(Asm::RDX, Asm::RAX);
+            $a->movImm(Asm::RAX, 0);
+        } else {
+            $a->movRR(Asm::RAX, Asm::RDX);
+            $a->shiftCl($signed ? 7 : 5, Asm::RAX);
+            if ($signed) { $a->movImm(Asm::RCX, 63); $a->shiftCl(7, Asm::RDX); }
+            else $a->movImm(Asm::RDX, 0);
+        }
+        $a->bind($done);
+    }
+
+    // RDX:RAX = -RDX:RAX
+    private function neg128(): void {
+        $a = $this->a;
+        $a->not(Asm::RAX);
+        $a->not(Asm::RDX);
+        $a->movImm(Asm::R11, 1);
+        $a->add(Asm::RAX, Asm::R11);
+        $a->movImm(Asm::R11, 0);
+        $a->adc(Asm::RDX, Asm::R11);
+    }
+
+    // x (RDX:RAX) * y (R8:RCX), panicking on overflow.
+    private function mul128(bool $signed): void {
+        $a = $this->a;
+        if ($signed) {
+            // the magnitudes, multiplied unsigned; the sign after
+            $a->movRR(Asm::R14, Asm::RDX);
+            $a->xor(Asm::R14, Asm::R8);         // bit 63: the result is negative
+            $absX = $a->label();
+            $a->test(Asm::RDX, Asm::RDX);
+            $a->jcc(Asm::NS, $absX);
+            $this->neg128();
+            $a->bind($absX);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RDX);
+            $a->movRR(Asm::RAX, Asm::RCX);
+            $a->movRR(Asm::RDX, Asm::R8);
+            $absY = $a->label();
+            $a->test(Asm::RDX, Asm::RDX);
+            $a->jcc(Asm::NS, $absY);
+            $this->neg128();
+            $a->bind($absY);
+            $a->movRR(Asm::RCX, Asm::RAX);
+            $a->movRR(Asm::R8, Asm::RDX);
+            $a->pop(Asm::RDX);
+            $a->pop(Asm::RAX);
+            $a->push(Asm::R14);
+            $a->push(Asm::R14);
+            $this->mulU128();
+            $a->pop(Asm::R14);
+            $a->pop(Asm::R14);
+            // the magnitude must fit: below 2^127, or exactly 2^127 when negative
+            $fits = $a->label();
+            $a->test(Asm::RDX, Asm::RDX);
+            $a->jcc(Asm::NS, $fits);
+            $a->test(Asm::R14, Asm::R14);
+            $this->panicIf(Asm::NS, 'attempt to multiply with overflow');
+            $a->test(Asm::RAX, Asm::RAX);
+            $this->panicIf(Asm::NE, 'attempt to multiply with overflow');
+            $a->movImm(Asm::R11, PHP_INT_MIN);
+            $a->cmp(Asm::RDX, Asm::R11);
+            $this->panicIf(Asm::NE, 'attempt to multiply with overflow');
+            $a->bind($fits);
+            $done = $a->label();
+            $a->test(Asm::R14, Asm::R14);
+            $a->jcc(Asm::NS, $done);
+            $this->neg128();
+            $a->bind($done);
+            return;
+        }
+        $this->mulU128();
+    }
+
+    // RDX:RAX * R8:RCX modulo 2^128 (the same for signed and unsigned).
+    private function mulWrap128(): void {
+        $a = $this->a;
+        $a->push(Asm::R8);                      // [rsp+24] y1
+        $a->push(Asm::RCX);                     // [rsp+16] y0
+        $a->push(Asm::RDX);                     // [rsp+8]  x1
+        $a->push(Asm::RAX);                     // [rsp]    x0
+        $a->load(Asm::RAX, Asm::RSP, 8);
+        $a->load(Asm::RCX, Asm::RSP, 16);
+        $a->imul(Asm::RAX, Asm::RCX);
+        $a->movRR(Asm::R9, Asm::RAX);
+        $a->load(Asm::RAX, Asm::RSP, 0);
+        $a->load(Asm::RCX, Asm::RSP, 24);
+        $a->imul(Asm::RAX, Asm::RCX);
+        $a->add(Asm::R9, Asm::RAX);
+        $a->load(Asm::RAX, Asm::RSP, 0);
+        $a->load(Asm::RCX, Asm::RSP, 16);
+        $a->mul(Asm::RCX);
+        $a->add(Asm::RDX, Asm::R9);
+        $a->addImm(Asm::RSP, 32);
+    }
+
+    // Unsigned RDX:RAX * R8:RCX into RDX:RAX, panicking on overflow.
+    private function mulU128(): void {
+        $a = $this->a;
+        $a->push(Asm::R8);                      // [rsp+24] y1
+        $a->push(Asm::RCX);                     // [rsp+16] y0
+        $a->push(Asm::RDX);                     // [rsp+8]  x1
+        $a->push(Asm::RAX);                     // [rsp]    x0
+        $skip = $a->label();
+        $a->load(Asm::RAX, Asm::RSP, 8);
+        $a->test(Asm::RAX, Asm::RAX);
+        $a->jcc(Asm::E, $skip);
+        $a->load(Asm::RAX, Asm::RSP, 24);
+        $a->test(Asm::RAX, Asm::RAX);
+        $this->panicIf(Asm::NE, 'attempt to multiply with overflow');   // both high words
+        $a->bind($skip);
+        $a->load(Asm::RAX, Asm::RSP, 8);        // x1 * y0
+        $a->load(Asm::RCX, Asm::RSP, 16);
+        $a->mul(Asm::RCX);
+        $a->test(Asm::RDX, Asm::RDX);
+        $this->panicIf(Asm::NE, 'attempt to multiply with overflow');
+        $a->movRR(Asm::R9, Asm::RAX);
+        $a->load(Asm::RAX, Asm::RSP, 0);        // x0 * y1
+        $a->load(Asm::RCX, Asm::RSP, 24);
+        $a->mul(Asm::RCX);
+        $a->test(Asm::RDX, Asm::RDX);
+        $this->panicIf(Asm::NE, 'attempt to multiply with overflow');
+        $a->add(Asm::R9, Asm::RAX);
+        $this->panicIf(Asm::B, 'attempt to multiply with overflow');
+        $a->load(Asm::RAX, Asm::RSP, 0);        // x0 * y0
+        $a->load(Asm::RCX, Asm::RSP, 16);
+        $a->mul(Asm::RCX);
+        $a->add(Asm::RDX, Asm::R9);
+        $this->panicIf(Asm::B, 'attempt to multiply with overflow');
+        $a->addImm(Asm::RSP, 32);
+    }
+
+    // x (RDX:RAX) / or % y (R8:RCX), by shifting and subtracting.
+    private function divmod128(bool $signed, bool $rem): void {
+        $a = $this->a;
+        $a->movRR(Asm::R11, Asm::RCX);
+        $a->or(Asm::R11, Asm::R8);
+        $this->panicIf(Asm::E, $rem ? 'attempt to calculate the remainder with a divisor of zero' : 'attempt to divide by zero');
+        if ($signed) {
+            // MIN / -1 overflows
+            $ok = $a->label();
+            $a->movRR(Asm::R11, Asm::RCX);
+            $a->and(Asm::R11, Asm::R8);
+            $a->cmpImm(Asm::R11, -1);
+            $a->jcc(Asm::NE, $ok);
+            $a->test(Asm::RAX, Asm::RAX);
+            $a->jcc(Asm::NE, $ok);
+            $a->movImm(Asm::R11, PHP_INT_MIN);
+            $a->cmp(Asm::RDX, Asm::R11);
+            $this->panicIf(Asm::E, $rem ? 'attempt to calculate the remainder with overflow' : 'attempt to divide with overflow');
+            $a->bind($ok);
+            // the signs: of the quotient (R14) and of the remainder (R15, the dividend's)
+            $a->movRR(Asm::R14, Asm::RDX);
+            $a->xor(Asm::R14, Asm::R8);
+            $a->movRR(Asm::R15, Asm::RDX);
+            $absX = $a->label();
+            $a->test(Asm::RDX, Asm::RDX);
+            $a->jcc(Asm::NS, $absX);
+            $this->neg128();
+            $a->bind($absX);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RDX);
+            $a->movRR(Asm::RAX, Asm::RCX);
+            $a->movRR(Asm::RDX, Asm::R8);
+            $absY = $a->label();
+            $a->test(Asm::RDX, Asm::RDX);
+            $a->jcc(Asm::NS, $absY);
+            $this->neg128();
+            $a->bind($absY);
+            $a->movRR(Asm::RCX, Asm::RAX);
+            $a->movRR(Asm::R8, Asm::RDX);
+            $a->pop(Asm::RDX);
+            $a->pop(Asm::RAX);
+        }
+        // n = RDX:RAX, d = R8:RCX, q = R10:R9, r = R12:R11, 128 rounds
+        $a->movImm(Asm::R9, 0);
+        $a->movImm(Asm::R10, 0);
+        $a->movImm(Asm::R11, 0);
+        $a->movImm(Asm::R12, 0);
+        $a->movImm(Asm::R13, 128);
+        $loop = $a->label();
+        $a->bind($loop);
+        $a->add(Asm::RAX, Asm::RAX);            // (r, n) <<= 1
+        $a->adc(Asm::RDX, Asm::RDX);
+        $a->adc(Asm::R11, Asm::R11);
+        $a->adc(Asm::R12, Asm::R12);
+        $a->add(Asm::R9, Asm::R9);              // q <<= 1
+        $a->adc(Asm::R10, Asm::R10);
+        $below = $a->label();
+        $cmpLow = $a->label();
+        $a->cmp(Asm::R12, Asm::R8);
+        $a->jcc(Asm::NE, $cmpLow);
+        $a->cmp(Asm::R11, Asm::RCX);
+        $a->bind($cmpLow);
+        $a->jcc(Asm::B, $below);                // r < d
+        $a->sub(Asm::R11, Asm::RCX);
+        $a->sbb(Asm::R12, Asm::R8);
+        $a->movImm(Asm::RBX, 1);
+        $a->or(Asm::R9, Asm::RBX);
+        $a->bind($below);
+        $a->subImm(Asm::R13, 1);
+        $a->jcc(Asm::NE, $loop);
+        if ($rem) { $a->movRR(Asm::RAX, Asm::R11); $a->movRR(Asm::RDX, Asm::R12); }
+        else { $a->movRR(Asm::RAX, Asm::R9); $a->movRR(Asm::RDX, Asm::R10); }
+        if ($signed) {
+            $done = $a->label();
+            $a->test($rem ? Asm::R15 : Asm::R14, $rem ? Asm::R15 : Asm::R14);
+            $a->jcc(Asm::NS, $done);
+            $this->neg128();
+            $a->bind($done);
+        }
+    }
+
     // Panics if RAX does not fit type $t (after 64-bit arithmetic on
     // sign/zero-extended operands; 64-bit types use the flags).
     private function overflowCheck(Ty $t, string $what): void {
@@ -1461,7 +1867,46 @@ final class Backend {
         $this->storeResult($dest);
     }
 
+    // Integer intrinsics on i128 / u128.
+    private function wideIntrinsic(string $name, array $ops, Place $dest, TyInt $t): bool {
+        $a = $this->a;
+        $plain = ['wrapping_add' => '+', 'wrapping_sub' => '-', 'wrapping_mul' => '*'];
+        $checked = ['unchecked_add' => '+', 'unchecked_sub' => '-', 'unchecked_mul' => '*', 'unchecked_div' => '/',
+            'unchecked_rem' => '%', 'exact_div' => '/', 'unchecked_shl' => '<<', 'unchecked_shr' => '>>'];
+        if (isset($plain[$name]) || isset($checked[$name])) {
+            $this->wideBinary($plain[$name] ?? $checked[$name], $ops[0], $ops[1], $t, !isset($plain[$name]));
+            $this->storeResult($dest, true);
+            return true;
+        }
+        if ($name === 'add_with_overflow' || $name === 'sub_with_overflow') {
+            // (the wrapped result, whether it overflowed)
+            $this->load128($ops[1]);
+            $a->push(Asm::RDX);
+            $a->push(Asm::RAX);
+            $this->load128($ops[0]);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::R8);
+            if ($name === 'add_with_overflow') { $a->add(Asm::RAX, Asm::RCX); $a->adc(Asm::RDX, Asm::R8); }
+            else { $a->sub(Asm::RAX, Asm::RCX); $a->sbb(Asm::RDX, Asm::R8); }
+            $a->setcc($t->signed ? Asm::O : Asm::B, Asm::R9);
+            $a->push(Asm::R9);
+            $a->push(Asm::RDX);
+            $a->push(Asm::RAX);
+            $this->addr($dest);
+            $a->movRR(Asm::RDI, Asm::RAX);
+            $a->pop(Asm::RAX);
+            $a->pop(Asm::RDX);
+            $a->pop(Asm::R9);
+            $a->store(Asm::RDI, 0, Asm::RAX);
+            $a->store(Asm::RDI, 8, Asm::RDX);
+            $a->store(Asm::RDI, $this->layout($this->placeTy($dest))->fields[1], Asm::R9, 1);
+            return true;
+        }
+        return false;
+    }
+
     private function intrinsicCall(string $name, array $ops, Place $dest, array $targs): void {
+        if (isset($targs[0]) && $targs[0] instanceof TyInt && $targs[0]->bits === 128 && $this->wideIntrinsic($name, $ops, $dest, $targs[0])) return;
         if (preg_match('/^atomic_(load|store|xchg|cxchgweak|cxchg|xadd|xsub|and|or|xor|nand|umax|umin|max|min|fence|singlethreadfence)(_|$)/', $name, $m)) {
             $this->atomic($m[1], $ops, $dest, $targs[0] ?? Ty::unit());
             return;

@@ -222,6 +222,8 @@
     "fundamentals\/valid\/tuple_index.rs",
     "fundamentals\/valid\/tuple_return.rs",
     "fundamentals\/valid\/tuple_struct.rs",
+    "fundamentals\/valid\/u128_param_return.rs",
+    "fundamentals\/valid\/u128_smoke.rs",
     "fundamentals\/valid\/u16_smoke.rs",
     "fundamentals\/valid\/u32_smoke.rs",
     "fundamentals\/valid\/u64_copy.rs",

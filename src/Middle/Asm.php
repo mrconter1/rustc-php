@@ -186,6 +186,8 @@ final class Asm {
     }
 
     public function add(int $d, int $s): void { $this->alu(0x01, $d, $s); }
+    public function adc(int $d, int $s): void { $this->alu(0x11, $d, $s); }
+    public function sbb(int $d, int $s): void { $this->alu(0x19, $d, $s); }
     public function or(int $d, int $s): void  { $this->alu(0x09, $d, $s); }
     public function and(int $d, int $s): void { $this->alu(0x21, $d, $s); }
     public function sub(int $d, int $s): void { $this->alu(0x29, $d, $s); }

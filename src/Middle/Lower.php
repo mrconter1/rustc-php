@@ -1424,7 +1424,8 @@ final class Lower {
                 return ['const', $ty, (float)$e['value']];
             case 'INT_LIT':
                 $v = $e['value'];
-                if (is_string($v)) $v = self::bigInt($v);
+                // above i64::MAX: ['big', low 64 bits, high 64 bits] (u64 and 128-bit literals)
+                if (is_string($v)) { [$lo, $hi] = self::bigInt128($v); $v = $hi === 0 && $lo >= 0 ? $lo : ['big', $lo, $hi]; }
                 if ($e['suffix'] !== null && $e['suffix'] !== '') {
                     if (!in_array($e['suffix'], Ty::INT_NAMES, true)) throw $this->err("invalid suffix `{$e['suffix']}`", $e);
                     $ty = Ty::int($e['suffix']);
@@ -1457,6 +1458,37 @@ final class Lower {
 
     // An integer literal beyond PHP's int range (the lexer keeps its text), as
     // its 64-bit two's complement: 16-bit limbs, so nothing overflows.
+    // -v for a literal value: an int, or ['big', lo, hi] (128-bit two's
+    // complement), back to an int when the result fits 64 bits.
+    private static function negConst(int|float|array $v): int|float|array {
+        if (is_float($v)) return -$v;
+        [$lo, $hi] = is_array($v) ? [$v[1], $v[2]] : [$v, $v < 0 ? -1 : 0];
+        $nlo = $lo === PHP_INT_MIN ? PHP_INT_MIN : -$lo;
+        $nhi = ~$hi + ($lo === 0 ? 1 : 0);
+        return $nhi === ($nlo < 0 ? -1 : 0) ? $nlo : ['big', $nlo, $nhi];
+    }
+
+    // A literal's value as [low 64 bits, high 64 bits] (two's complement words).
+    public static function bigInt128(string $text): array {
+        $base = 10;
+        $text = str_replace('_', '', $text);
+        if (preg_match('/^0([xob])(.*)$/', $text, $m)) {
+            $base = ['x' => 16, 'o' => 8, 'b' => 2][$m[1]];
+            $text = $m[2];
+        }
+        $limbs = array_fill(0, 8, 0); // 16 bits each, least significant first
+        foreach (str_split(strtolower($text)) as $ch) {
+            $carry = intval($ch, 36);
+            for ($i = 0; $i < 8; $i++) {
+                $x = $limbs[$i] * $base + $carry;
+                $limbs[$i] = $x & 0xFFFF;
+                $carry = $x >> 16;
+            }
+        }
+        $word = fn(int $k) => $limbs[$k] | ($limbs[$k + 1] << 16) | ($limbs[$k + 2] << 32) | ($limbs[$k + 3] << 48);
+        return [$word(0), $word(4)];
+    }
+
     public static function bigInt(string $text): int {
         $base = 10;
         if (preg_match('/^0([xob])(.*)$/', $text, $m)) {
@@ -2106,7 +2138,7 @@ final class Lower {
                 $d = $this->inf->deep($t, true);
                 if ($d instanceof TyInt && !$d->signed) throw $this->err("cannot apply unary operator `-` to type `{$d->name}`", $e);
             };
-            return ['const', $op[1], -$op[2]];
+            return ['const', $op[1], self::negConst($op[2])];
         }
         $a = $this->expr($e['expr'], $expect);
         $t = $this->inf->shallow($this->opTy($a));
