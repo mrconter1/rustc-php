@@ -1,6 +1,7 @@
 [
     "arrays_slices",
     "atomics",
+    "calculator",
     "chars",
     "cmp_mem",
     "const_generic_arrays",
@@ -14,6 +15,7 @@
     "int128",
     "int128_bits",
     "int_methods",
+    "inventory",
     "iter_adapters",
     "iter_more",
     "option_map",
