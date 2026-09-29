@@ -2,8 +2,10 @@
     "arrays_slices",
     "chars",
     "cmp_mem",
+    "const_generic_arrays",
     "derives",
     "drops",
+    "formatting",
     "int_methods",
     "iter_adapters",
     "iter_more",
@@ -13,6 +15,7 @@
     "slice_more",
     "slice_sort",
     "strs",
+    "trait_objects",
     "try_zip",
     "user_traits"
 ]

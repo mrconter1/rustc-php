@@ -209,8 +209,17 @@ final class Lower {
         $inf->normalizer = fn(TyProj $p, Infer $i) => $this->normalize($p, $i);
         $pairs = array_map(null, $ts['params'], $is['params']);
         $pairs[] = [$ts['ret'], $is['ret']];
+        // inside the impl, `Self::Name` is the impl's own `type Name = ..`
+        // (`impl<T, U> TryFrom<U> for T { type Error = Infallible; .. }`)
+        $own = function (Ty $t) use (&$own, $trait, $im): Ty {
+            if ($t instanceof TyProj && $t->trait === $trait && $t->self === $this->implSelf[$im->id]
+                && ($im->assoc[$t->name] ?? null)?->kind === 'type' && $im->assoc[$t->name]->syn['type'] !== null) {
+                return $this->lowerTy($im->assoc[$t->name]->syn['type'], $this->envFor($im->assoc[$t->name]));
+            }
+            return $t->children() ? $t->map($own) : $t;
+        };
         foreach ($pairs as $k => [$want, $got]) {
-            $want = $this->normalizeDeep(Ty::subst($want, $map), $inf);
+            $want = $this->normalizeDeep($own(Ty::subst($want, $map)), $inf);
             if (!$inf->unify($want, $got)) {
                 $what = $k === count($pairs) - 1 ? 'return type' : 'parameter ' . ($k + 1);
                 throw $this->err("method `{$f->name}` has an incompatible type for trait: $what is `$got`, the trait says `$want`", $f->syn);
@@ -264,6 +273,23 @@ final class Lower {
         $m = $this->r->root->values['main'] ?? null;
         if ($m === null || $m->kind !== 'fn') throw new RustError('`main` function not found in crate');
         return $m;
+    }
+
+    // The integer type of `#[repr(u8)]` and the like on an item, or null.
+    private array $reprCache = [];
+
+    public function reprInt(Def $d): ?string {
+        if (array_key_exists($d->id, $this->reprCache)) return $this->reprCache[$d->id];
+        $toks = $this->tokensOf($d);
+        foreach ($d->syn['attrs'] ?? [] as $a) {
+            $isRepr = false;
+            for ($i = $a['from']; $i <= $a['to']; $i++) {
+                $v = $toks[$i]->value ?? null;
+                if ($v === 'repr') $isRepr = true;
+                elseif ($isRepr && in_array($v, Ty::INT_NAMES, true)) return $this->reprCache[$d->id] = $v;
+            }
+        }
+        return $this->reprCache[$d->id] = null;
     }
 
     private function tokensOf(Def $d): array {
@@ -462,6 +488,14 @@ final class Lower {
             if ($first === 'Self' && $im !== null && ($im->assoc[$segs[1]['name']] ?? null)?->kind === 'type'
                 && ($im->assoc[$segs[1]['name']]->syn['type'] ?? null) !== null) {
                 return $this->lowerTy($im->assoc[$segs[1]['name']]->syn['type'], $env);
+            }
+            // ... or, when a supertrait declares it, that trait's with the impl's
+            // arguments (`Self::Output` in `impl IndexMut<I> for [T; N]`: `<Self as Index<I>>::Output`)
+            if ($first === 'Self' && $im !== null && $env['self'] !== null && isset($this->implTrait[$im->id])) {
+                foreach ($this->withSupertraits([$this->implTrait[$im->id]], $env['self']) as $b) {
+                    if (($b[0]->assoc[$segs[1]['name']] ?? null)?->kind !== 'type') continue;
+                    return $this->normalize(Ty::proj($b[0], $env['self'], $b[1], $segs[1]['name']), $env['infer'] ?? new Infer());
+                }
             }
             if ($first === 'Self' && $env['self'] !== null) return $this->assocType($env['self'], $segs[1]['name'], $env, $node);
             if (isset($env['params'][$first])) return $this->assocType($env['params'][$first], $segs[1]['name'], $env, $node);
@@ -1080,8 +1114,15 @@ final class Lower {
                 return ['cast', $op, $w];
             }
         }
-        if ($got instanceof TyFnDef && $w instanceof TyFnPtr) return ['cast', $op, $w];
-        if ($got instanceof TyClosure && $w instanceof TyFnPtr) return ['cast', $op, $w]; // non-capturing closures
+        if (($got instanceof TyFnDef || $got instanceof TyClosure) && $w instanceof TyFnPtr) {
+            // the signatures agree (`Display::fmt` as `fn(&T, &mut Formatter) -> Result`: Self is T)
+            $sig = $this->callableSig($got);
+            if ($sig !== null && count($sig[0]) === count($w->params)) {
+                foreach ($sig[0] as $i => $pt) $this->unifyOrFail($w->params[$i], $pt, $node);
+                $this->unifyOrFail($w->ret, $sig[1], $node);
+            }
+            return ['cast', $op, $w]; // closures: non-capturing ones
+        }
         // &T to &dyn Trait (T: Trait), also for raw pointers
         if (($w instanceof TyRef || $w instanceof TyPtr) && ($got instanceof TyRef || $got instanceof TyPtr)
             && ($wi = $this->inf->shallow($w->inner)) instanceof TyDyn && !($this->inf->shallow($got->inner) instanceof TyDyn)) {
@@ -1344,12 +1385,12 @@ final class Lower {
             case 'ArrayRepeat':
                 $want = $expect !== null ? $this->inf->shallow($expect) : null;
                 $elemTy = $want instanceof TyArray ? $want->elem : $this->inf->fresh();
-                $n = $this->constUsize($e['len'], $this->env);
+                $len = $this->arrayLen($e['len'], $this->env); // a const or a const parameter (`[x; N]`)
                 $op = $this->expr($e['elem'], $elemTy);
                 $one = $this->temp($elemTy);
                 $this->coerceInto($one, $op, $elemTy, $e);
-                $t = $this->temp(Ty::array($elemTy, $n));
-                $this->assign($t, ['agg', ['array'], array_fill(0, $n, ['copy', $one])]);
+                $t = $this->temp(Ty::array($elemTy, $len));
+                $this->assign($t, ['repeat', ['copy', $one], $len]);
                 return $this->use($t);
             case 'MacroExpr': return $this->macro($e['mac'], $e, $expect);
             case 'Closure': return $this->closure($e, $expect);
@@ -1375,6 +1416,8 @@ final class Lower {
             case 'FALSE': return ['const', Ty::bool(), false];
             case 'CHAR_LIT': return ['const', Ty::char(), self::codePoint($e['value'])];
             case 'STR_LIT': return ['const', Ty::ref(Ty::str()), $e['value']];
+            // b"..": a reference to a byte array, in the data section
+            case 'BYTE_STR_LIT': return ['const', Ty::ref(Ty::array(Ty::int('u8'), Ty::const(strlen($e['value'])))), ['bytes', $e['value']]];
             case 'FLOAT_LIT':
                 $w = $expect !== null ? $this->inf->shallow($expect) : null;
                 $ty = $e['suffix'] ? Ty::float($e['suffix']) : ($w instanceof TyFloat ? $w : Ty::float('f64'));
@@ -2167,16 +2210,28 @@ final class Lower {
                 if ($this->inf->shallow($ti) instanceof TyInfer) $this->inf->unify($ti, $fi);
             };
         }
+        // `p as _` (`ptr_guaranteed_cmp(self as _, other as _)`): what the
+        // context leaves open is p's own type, pointee included
+        if ($toS instanceof TyInfer && !$toS->int && ($from instanceof TyRef || $from instanceof TyPtr)) {
+            array_unshift($this->pendingChecks, function () use ($to, $from) {
+                $t = $this->inf->shallow($to);
+                if ($t instanceof TyInfer) $this->inf->unify($to, $from);
+                elseif ($t instanceof TyPtr && $this->inf->shallow($t->inner) instanceof TyInfer) $this->inf->unify($t->inner, $from->inner);
+            });
+        }
         $ok = match (true) {
             $toS instanceof TyInt => $from instanceof TyInt || $from instanceof TyBool || $from instanceof TyChar
-                || ($from instanceof TyInfer && $from->int) || $from instanceof TyPtr
+                || ($from instanceof TyInfer && $from->int) || $from instanceof TyPtr || $from instanceof TyFnPtr
+                || $from instanceof TyFnDef || $from instanceof TyFloat
                 || ($from instanceof TyAdt && $from->def->kind === 'enum' && $this->fieldless($from->def)),
+            $toS instanceof TyFloat => $from instanceof TyInt || $from instanceof TyFloat || $from instanceof TyInfer,
             $toS instanceof TyChar => $from === Ty::int('u8') || $from instanceof TyChar,
             $toS instanceof TyBool => $from instanceof TyBool,
             // `&[T; N] as &[T]`: a coercion written as a cast
             $toS instanceof TyRef => $from instanceof TyRef && ($this->inf->probe(fn() => $this->inf->unify($from, $toS))
                 || ($this->inf->shallow($from->inner) instanceof TyArray && $this->inf->shallow($toS->inner) instanceof TySlice)),
             $toS instanceof TyPtr => $from instanceof TyPtr || $from instanceof TyRef || $from instanceof TyInt || $from instanceof TyFnDef
+                || $from instanceof TyFnPtr
                 || ($from instanceof TyInfer && $from->int && $this->inf->unify($from, Ty::int('usize'))),
             $toS instanceof TyFnPtr => $from instanceof TyFnDef || $from instanceof TyFnPtr,
             // `x as _`: the target comes from the context (checked no further)
@@ -2996,8 +3051,17 @@ final class Lower {
     // `self` method of U, or a `&self` / `&mut self` method when U is a
     // reference), then with U auto-referenced (&U, then &mut U). Inherent
     // methods before trait methods at every probe.
-    private function methodCall(array $e, ?Ty $expect): array {
-        $recv = $this->placeOrTemp($e['recv'], null);
+    private function methodCall(array $e, ?Ty $expect, bool $mutRecv = false): array {
+        // `v[..8].copy_from_slice(..)`: an indexed receiver of a `&mut self`
+        // method is IndexMut, which is only known once the method is: lower
+        // it as Index, and again as IndexMut if the method turns out to need it
+        $snap = !$mutRecv && $e['recv']['k'] === 'Index' ? $this->snapshot() : null;
+        if ($mutRecv) $this->wantMut = true;
+        try {
+            $recv = $this->placeOrTemp($e['recv'], null);
+        } finally {
+            if ($mutRecv) $this->wantMut = false;
+        }
         $rt = $this->inf->shallow($this->body->placeTy($recv));
         // a method on an unsuffixed integer literal (`3.cmp(&5)`): i32
         if ($rt instanceof TyInfer && $rt->int) {
@@ -3051,6 +3115,10 @@ final class Lower {
             throw $this->err("no method named `{$e['name']}` found for `" . $this->inf->deep($rt) . "` in the current scope", $e);
         }
         [$fn, $implArgs, $self] = $found;
+        if ($snap !== null && ($adj === 'mut' || $adj === 'mutval')) {
+            $this->restoreSnapshot($snap);
+            return $this->methodCall($e, $expect, true);
+        }
         if (getenv('DBG')) fwrite(STDERR, "method {$e['name']} on $rt -> " . $fn->path() . " ({$fn->parent->kind}) adj=$adj
 ");
         $fnArgs = [];
@@ -3080,6 +3148,26 @@ final class Lower {
                 $selfOp = [$mut ? 'move' : 'copy', $r];
         }
         return $this->callFn($fn, [...$implArgs, ...$fnArgs], $e['args'], $e, $expect, $selfOp);
+    }
+
+    // The state of the function being lowered, to go back to.
+    private function snapshot(): array {
+        $bb = $this->body->blocks[$this->bb];
+        return [count($this->body->blocks), count($this->body->locals), $this->bb, count($bb->stmts), $bb->term,
+            $this->dead, $this->inf->snapshot(), count($this->pendingChecks), count($this->closureBodies)];
+    }
+
+    private function restoreSnapshot(array $s): void {
+        [$nb, $nl, $bb, $ns, $term, $dead, $vals, $np, $nc] = $s;
+        $this->body->blocks = array_slice($this->body->blocks, 0, $nb);
+        $this->body->locals = array_slice($this->body->locals, 0, $nl);
+        $this->bb = $bb;
+        $this->body->blocks[$bb]->stmts = array_slice($this->body->blocks[$bb]->stmts, 0, $ns);
+        $this->body->blocks[$bb]->term = $term;
+        $this->dead = $dead;
+        $this->inf->restore($vals);
+        $this->pendingChecks = array_slice($this->pendingChecks, 0, $np);
+        $this->closureBodies = array_slice($this->closureBodies, 0, $nc);
     }
 
     // A `&mut` borrow needs a `mut` binding or a place behind `&mut`.
@@ -3118,6 +3206,12 @@ final class Lower {
                 if ($fn !== null && $fn->kind === 'fn' && $ok($fn)) return [$fn, [$t, ...$targs], $t];
             }
             return null;
+        }
+        // a where clause of the function being lowered about this very type
+        // (`where Self: Add<U, Output = Self>` in an impl for Simd<T, N>)
+        foreach ($this->whereBoundsOnType($t) as [$tr, $targs]) {
+            $fn = $tr->assoc[$name] ?? null;
+            if ($fn !== null && $fn->kind === 'fn' && $ok($fn)) return [$fn, [$t, ...$targs], $t];
         }
         foreach ($this->traitsByMethod[$name] ?? [] as $tr) {
             if (!$ok($tr->assoc[$name])) continue;
@@ -3185,6 +3279,46 @@ final class Lower {
         throw $this->err("ambiguous associated type `$name` for `$b`", $node);
     }
 
+    // Bounds the where clauses of the function being lowered (and its impl)
+    // put on a type that is not a plain parameter: [trait, args, eqs].
+    private array $whereOnTypeCache = [];
+
+    private function unifyAllIn(array $as, array $bs, Infer $inf): bool {
+        foreach ($as as $i => $x) if (!$inf->unify($x, $bs[$i])) return false;
+        return true;
+    }
+
+    private function whereBoundsOnType(Ty $t): array {
+        if (!isset($this->fn) || $t instanceof TyParam || $t instanceof TyInfer || $t->hasInfer()) return [];
+        $key = $this->fn->id . '|' . $t->key;
+        if (isset($this->whereOnTypeCache[$key])) return $this->whereOnTypeCache[$key];
+        $this->whereOnTypeCache[$key] = [];
+        $out = [];
+        for ($d = $this->fn; $d !== null && !in_array($d->kind, ['mod', 'block'], true); $d = $d->parent) {
+            if (!isset($d->syn['where'])) continue;
+            $env = null;
+            foreach ($d->syn['where'] as $w) {
+                if ($w['k'] !== 'TypePred') continue;
+                // plain parameters are boundsOf's business
+                if ($w['type']['k'] === 'PathType' && count($w['type']['path']['segs'] ?? []) === 1
+                    && $w['type']['path']['segs'][0]['name'] !== 'Self' && !isset($w['type']['path']['segs'][0]['args'])) continue;
+                $env ??= $this->envFor($d);
+                try {
+                    $wt = $this->lowerTy($w['type'], $env);
+                } catch (RustError) {
+                    continue;
+                }
+                if ($wt !== $t) continue;
+                foreach ($w['bounds'] as $b) {
+                    if ($b['k'] !== 'TraitBound' || ($b['maybe'] ?? false)) continue;
+                    $tr = $this->traitRef($b['path'], $env, $d->syn, $t);
+                    if ($tr !== null) $out[] = $tr;
+                }
+            }
+        }
+        return $this->whereOnTypeCache[$key] = $this->withSupertraits($out, $t);
+    }
+
     // The trait among $tr and its supertraits that declares associated type $name.
     private function traitDeclaring(Def $tr, string $name, array $seen = []): ?Def {
         if (($tr->assoc[$name] ?? null)?->kind === 'type') return $tr;
@@ -3247,8 +3381,22 @@ final class Lower {
         }
         if ($self instanceof TyProj) {
             $n = $this->normalize($self, $inf);
-            if ($n === $self) return $p;
+            if ($n === $self) {
+                // the bounds on the projection itself (`type IntoIter: Iterator<Item = Self::Item>`)
+                foreach ($this->boundsOfProj($inf->deep($self)) as $bound) {
+                    if ($bound[0] === $p->trait && isset($bound[2][$p->name]) && $bound[2][$p->name] !== $p) {
+                        $r = $bound[2][$p->name];
+                        return $r instanceof TyProj ? $this->normalize($r, $inf) : $r;
+                    }
+                }
+                return $p;
+            }
             return $this->normalize(Ty::proj($p->trait, $n, $p->args, $p->name), $inf);
+        }
+        // `where Simd<T, N>: Add<U, Output = Simd<T, N>>` in the function being lowered
+        foreach ($this->whereBoundsOnType($self) as $bound) {
+            if ($bound[0] !== $p->trait || !isset($bound[2][$p->name])) continue;
+            if (count($bound[1]) === count($p->args) && $inf->probe(fn() => $this->unifyAllIn($bound[1], $p->args, $inf))) return $bound[2][$p->name];
         }
         $sel = $this->selectImpl($p->trait, $self, $p->args, $inf);
         if ($sel === null) return $p;
@@ -3516,7 +3664,12 @@ final class Lower {
             $itArgs = array_map(fn($a) => Ty::subst($a, $map), $this->implTrait[$im->id][1]);
             $ok = $inf->probe(function () use ($inf, $self, $t, $itArgs, $targs, $im, $implArgs, $map) {
                 if (!$inf->unify($self, $t)) return false;
-                foreach ($targs as $i => $a) if (isset($itArgs[$i]) && !$inf->unify($itArgs[$i], $a)) return false;
+                foreach ($targs as $i => $a) {
+                    if (!isset($itArgs[$i])) continue;
+                    // `impl<T> From<!> for T` is only for `!` (see the self type above)
+                    if (($inf->shallow($itArgs[$i]) instanceof TyNever) !== ($inf->shallow($a) instanceof TyNever)) return false;
+                    if (!$inf->unify($itArgs[$i], $a)) return false;
+                }
                 // parameters only the where clauses fix (`impl<B, I, F> Iterator
                 // for Map<I, F> where F: FnMut(I::Item) -> B`: B is F's output)
                 $this->inferFromParamBounds($this->ownParams($im), $implArgs, $map, $inf);
@@ -3532,6 +3685,25 @@ final class Lower {
             if ($ok) return [$im, $implArgs];
         }
         return null;
+    }
+
+    // The methods of a trait object's vtable, in slot order: the trait's own
+    // methods as declared, then its supertraits'.
+    private array $vtableCache = [];
+
+    public function vtableMethods(Def $trait): array {
+        if (isset($this->vtableCache[$trait->id])) return $this->vtableCache[$trait->id];
+        $out = [];
+        $traits = [$trait];
+        for ($i = 0; $i < count($traits); $i++) {
+            foreach ($traits[$i]->assoc as $item) if ($item->kind === 'fn') $out[] = $item;
+            foreach ($traits[$i]->syn['bounds'] ?? [] as $b) {
+                if ($b['k'] !== 'TraitBound' || ($b['maybe'] ?? false)) continue;
+                $sup = $this->traitDefOf($b['path'], $this->envFor($traits[$i]));
+                if ($sup !== null && !in_array($sup, $traits, true)) $traits[] = $sup;
+            }
+        }
+        return $this->vtableCache[$trait->id] = $out;
     }
 
     public function langItem(string $name): ?Def {
@@ -3723,6 +3895,8 @@ final class Lower {
         if ($hint === null && $expect !== null) {
             $x = $this->inf->shallow($expect);
             if ($x instanceof TyInfer && isset($this->opaqueOfVar[$x->id])) $hint = $this->opaqueBounds($this->opaqueOfVar[$x->id])['fn'] ?? null;
+            // a closure where a fn pointer is expected: its signature
+            if ($x instanceof TyFnPtr) $hint = [$x->params, $x->ret];
         }
         // captures: the enclosing locals the body names
         $paramNames = [];
@@ -3821,6 +3995,10 @@ final class Lower {
             if (($n['k'] ?? null) === 'PathExpr' && ($n['path']['k'] ?? null) === 'Path' && count($n['path']['segs']) === 1) {
                 $out[] = $n['path']['segs'][0]['name'];
             }
+            // `S { field }` reads the local `field`
+            if (($n['k'] ?? null) === 'StructLit') {
+                foreach ($n['fields'] as $f) if ($f['value'] === null) $out[] = $f['name'];
+            }
             if (isset($n['mac']) || ($n['k'] ?? null) === 'MacroCall') {
                 $mac = $n['mac'] ?? $n;
                 $toks = $this->tokensOf($this->fn);
@@ -3858,8 +4036,7 @@ final class Lower {
 
     private function macro(array $mac, array $node, ?Ty $expect = null): array {
         $name = end($mac['path']);
-        $toks = $this->tokensOf($this->fn);
-        $inner = array_slice($toks, $mac['args']['from'] + 1, $mac['args']['to'] - $mac['args']['from'] - 1);
+        $inner = $mac['inner_toks'] ?? array_slice($this->tokensOf($this->fn), $mac['args']['from'] + 1, $mac['args']['to'] - $mac['args']['from'] - 1);
         switch ($name) {
             case 'println':
             case 'print':
@@ -3880,8 +4057,11 @@ final class Lower {
                 // the arguments are type-checked (by reference); the value is a
                 // core::fmt::Arguments, built by an intrinsic
                 $pieces = $inner ? $this->formatArgs($inner, $node) : [];
+                if ($name === 'format_args_nl') $pieces[] = "\n"; // writeln!
                 $args = $this->r->langItems['format_arguments'] ?? null;
                 if ($args === null) throw $this->err('`format_args!` needs the `format_arguments` lang item', $node);
+                // the real core: a real fmt::Arguments, as rustc builds it
+                if ($this->hasInherent($args, 'new_v1')) return $this->realFormatArgs($pieces, $node);
                 $ty = Ty::adt($args, []);
                 $dest = $this->temp($ty);
                 $next = $this->body->newBlock();
@@ -3889,6 +4069,15 @@ final class Lower {
                 $this->term(['call', ['intrinsic', 'format_args', []], $ops, $dest, $next]);
                 $this->bb = $next;
                 return $this->use($dest);
+            case 'matches':
+                // left unexpanded inside a built-in's arguments (`debug_assert!(matches!(..))`):
+                // `match e { pat => true, _ => false }`
+                $args = array_values(array_filter($this->splitArgs($inner), fn($a) => $a !== []));
+                if (count($args) < 2) throw $this->err('`matches!` takes an expression and a pattern', $node);
+                $pat = array_merge(...array_map(fn($a, $i) => $i ? [new Token('COMMA', ',', 0, 0), ...$a] : $a, array_slice($args, 1), array_keys(array_slice($args, 1))));
+                $tpl = (new Lexer('match 0 { _ => true, _ => false }'))->tokenize();
+                $toks = [$tpl[0], ...$args[0], $tpl[2], ...$pat, ...array_slice($tpl, 4, count($tpl) - 5)];
+                return $this->expr($this->parseExpr($toks, $node), $expect);
             case 'asm':
             case 'global_asm':
                 // inline assembly is not checked or generated yet
@@ -3926,9 +4115,18 @@ final class Lower {
     }
 
     private function parseExpr(array $toks, array $node): array {
-        $p = new SynParser([...$toks, new Token('EOF', null, 0, 0)]);
+        $all = [...$toks, new Token('EOF', null, 0, 0)];
+        $p = new SynParser($all);
         $e = $p->expr();
         if (!$p->atEnd()) throw $this->err('Unexpected tokens in macro argument', $node);
+        // macros inside index into these tokens, not the function's: keep theirs
+        $attach = function (array &$n) use (&$attach, $all) {
+            if (isset($n['mac']['args']['from']) && !isset($n['mac']['inner_toks'])) {
+                $n['mac']['inner_toks'] = array_slice($all, $n['mac']['args']['from'] + 1, $n['mac']['args']['to'] - $n['mac']['args']['from'] - 1);
+            }
+            foreach ($n as $k => &$v) if (is_array($v) && $k !== 'inner_toks') $attach($v);
+        };
+        $attach($e);
         return $e;
     }
 
@@ -3971,6 +4169,65 @@ final class Lower {
         if ($lit !== '') $pieces[] = $lit;
         if ($next < count($ops) && !preg_match('/\{\d/', $s)) throw $this->err('argument never used', $node);
         return $pieces;
+    }
+
+    // `format_args!` against the real core: `Arguments::new_v1(&[pieces],
+    // &[rt::Argument::new_display(&x), ..])` (new_const without arguments),
+    // written as Rust over the already evaluated argument references and
+    // lowered like any expression. Formatting options (width, fill, ...)
+    // need new_v1_formatted and are not supported yet.
+    private int $fmtArgN = 0;
+
+    private function realFormatArgs(array $pieces, array $node): array {
+        $ctor = ['' => 'new_display', '?' => 'new_debug', 'x' => 'new_lower_hex', 'X' => 'new_upper_hex', 'o' => 'new_octal',
+            'b' => 'new_binary', 'p' => 'new_pointer', 'e' => 'new_lower_exp', 'E' => 'new_upper_exp'];
+        $strs = [];
+        $argv = [];
+        $scope = [];
+        $lit = null;
+        foreach ($pieces as $p) {
+            if (is_string($p)) { $lit = ($lit ?? '') . $p; continue; }
+            [$op, $spec] = $p;
+            if (!isset($ctor[$spec])) throw $this->err("The format spec `{:$spec}` is not supported by the new pipeline yet", $node);
+            $strs[] = $lit ?? '';
+            $lit = null;
+            $name = '__fmt_arg' . $this->fmtArgN++;
+            $scope[$name] = $this->opPlace($this->operandOf($op))->local;
+            $argv[] = "::core::fmt::rt::Argument::{$ctor[$spec]}($name)";
+        }
+        if ($lit !== null) $strs[] = $lit;
+        $pieceText = '&[' . implode(', ', array_map([self::class, 'rustStr'], $strs)) . ']';
+        $src = $argv ? "::core::fmt::Arguments::new_v1($pieceText, &[" . implode(', ', $argv) . '])'
+            : "::core::fmt::Arguments::new_const($pieceText)";
+        $this->scopes[] = $scope;
+        try {
+            return $this->expr($this->parseExpr((new Lexer($src))->tokenize(), $node));
+        } finally {
+            array_pop($this->scopes);
+        }
+    }
+
+    // A Rust string literal holding $s.
+    private static function rustStr(string $s): string {
+        $out = '"';
+        foreach ($s === '' ? [] : str_split($s) as $c) {
+            $o = ord($c);
+            $out .= match (true) {
+                $c === '"' => '\\"',
+                $c === '\\' => '\\\\',
+                $c === "\n" => '\\n',
+                $c === "\t" => '\\t',
+                $c === "\r" => '\\r',
+                $o < 0x20 || $o === 0x7F => sprintf('\\x%02x', $o),
+                default => $c, // UTF-8 bytes pass through
+            };
+        }
+        return $out . '"';
+    }
+
+    private function hasInherent(Def $adt, string $name): bool {
+        foreach ($this->inherent['adt' . $adt->id] ?? [] as $im) if (isset($im->assoc[$name])) return true;
+        return false;
     }
 
     // format_args! takes its arguments by reference.

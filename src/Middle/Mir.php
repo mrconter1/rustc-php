@@ -22,6 +22,7 @@ require_once __DIR__ . '/Ty.php';
 //             ['agg', kind, [Operand]]        kind: ['tuple'] | ['adt', TyAdt, variant] | ['array'] | ['closure', TyClosure]
 //             ['discr', Place]                an enum's variant index
 //             ['len', Place]                  a slice's or array's length
+//             ['repeat', Operand, Ty len]     `[x; N]`
 //   Stmt      ['assign', Place, Rvalue] | ['setdiscr', Place, variant]
 //   Term      ['goto', bb]
 //             ['switch', Operand, [[int, bb], ...], bb otherwise]
@@ -125,6 +126,7 @@ final class Body {
             'agg' => $rv[1][0] . '(' . implode(', ', array_map([self::class, 'operandText'], $rv[2])) . ')',
             'discr' => "discriminant({$rv[1]})",
             'len' => "len({$rv[1]})",
+            'repeat' => '[' . self::operandText($rv[1]) . "; {$rv[2]}]",
         };
     }
 

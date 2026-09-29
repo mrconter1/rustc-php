@@ -121,6 +121,15 @@ final class Infer {
         return false;
     }
 
+    // The bindings, to put back with restore() (speculative lowering).
+    public function snapshot(): array {
+        return $this->vals;
+    }
+
+    public function restore(array $vals): void {
+        $this->vals = $vals;
+    }
+
     public function isUnresolved(Ty $t): bool {
         return $this->shallow($t) instanceof TyInfer;
     }

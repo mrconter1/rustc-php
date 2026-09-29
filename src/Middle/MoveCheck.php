@@ -69,6 +69,7 @@ final class MoveCheck {
             case 'use':
             case 'un':
             case 'cast':
+            case 'repeat':
                 $this->operand($rv[$rv[0] === 'un' ? 2 : 1], $state, $report);
                 return;
             case 'bin':

@@ -106,6 +106,16 @@ final class Asm {
         $this->i64(0);
     }
 
+    // 8 bytes holding the absolute address of a label (a vtable entry); 0 for null.
+    public function dataLabel(?int $label): void {
+        if ($label !== null) $this->absFixups[] = [$this->pos(), $label];
+        $this->i64(0);
+    }
+
+    public function dataU64(int $v): void {
+        $this->i64($v);
+    }
+
     // Loads $size bytes from [base+disp] into $reg, sign- or zero-extended to 64 bits.
     public function load(int $reg, int $base, int $disp, int $size = 8, bool $signed = false): void {
         switch ($size) {

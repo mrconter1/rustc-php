@@ -9,6 +9,7 @@ final class Layout {
     public array $fields = [];    // field index => offset (structs, tuples, closures)
     public array $variants = [];  // enums: variant index => [field index => offset]
     public bool $enum = false;
+    public int $tag = 4;          // enums: the tag's size in bytes (it holds the variant index)
 
     public function __construct(public int $size, public int $align) {}
 }
@@ -30,6 +31,8 @@ final class Backend {
     private array $glueQueue = [];  // [Ty, label]
     private array $ctors = [];      // constructor + type key => label of its shim
     private array $ctorQueue = [];  // [Def, TyFnPtr, label]
+    private array $vtables = [];    // dyn + concrete type key => label
+    private array $vtableQueue = []; // [TyDyn, Ty, label]
     private array $needsDrop = [];  // type key => bool
 
     // per function
@@ -53,7 +56,12 @@ final class Backend {
         $a->movImm(Asm::RDI, 0);
         $a->movImm(Asm::RAX, 60);
         $a->syscall();
-        while ($this->queue || $this->glueQueue || $this->ctorQueue) {
+        while ($this->queue || $this->glueQueue || $this->ctorQueue || $this->vtableQueue) {
+            if ($this->vtableQueue) {
+                [$dyn, $ct, $label] = array_shift($this->vtableQueue);
+                $this->vtable($dyn, $ct, $label);
+                continue;
+            }
             if ($this->ctorQueue) {
                 [$d, $ft, $label] = array_shift($this->ctorQueue);
                 $this->ctorShim($d, $ft, $label);
@@ -168,11 +176,17 @@ final class Backend {
         if ($d->kind !== 'enum') {
             return $this->structLayout(array_map(fn($f) => $this->ty($this->lower->fieldTy($d, $f, $t->args)), $d->fields));
         }
-        $size = 4;
-        $align = 4;
+        // the tag: the `#[repr(..)]` integer; a fieldless enum's smallest that
+        // fits, like rustc (`ascii::Char` arrays are bytes); else 4 bytes
+        $repr = $this->lower->reprInt($d);
+        $fieldless = !array_filter($d->variants, fn($v) => $v->fields);
+        $tag = $repr !== null ? intdiv(Ty::int($repr)->bits, 8)
+            : ($fieldless ? (count($d->variants) <= 256 ? 1 : (count($d->variants) <= 65536 ? 2 : 4)) : 4);
+        $size = $tag;
+        $align = $tag;
         $variants = [];
         foreach ($d->variants as $v) {
-            $off = 4;
+            $off = $tag;
             $fields = [];
             foreach ($v->fields as $i => $f) {
                 $fl = $this->layout($this->ty($this->lower->fieldTy($d, $f, $t->args)));
@@ -187,6 +201,7 @@ final class Backend {
         $l = new Layout(self::alignUp($size, $align), $align);
         $l->variants = $variants;
         $l->enum = true;
+        $l->tag = $tag;
         return $l;
     }
 
@@ -299,6 +314,7 @@ final class Backend {
             if ($t instanceof TyRef && $t->inner instanceof TyStr) throw $this->ice('a &str constant loaded as a scalar');
             if ($v instanceof Ty) $v = $this->ty($v)->value; // a const generic parameter
             if (is_array($v) && $v[0] === 'ctor') { $a->movLabel($reg, $this->ctorFor($v[1], $t)); return; }
+            if (is_array($v) && $v[0] === 'bytes') { $a->movLabel($reg, $this->str($v[1])); return; }
             $a->movImm($reg, is_bool($v) ? (int)$v : (int)$v);
             return;
         }
@@ -350,6 +366,43 @@ final class Backend {
         $this->afterWrite($s[1], $s[2]);
     }
 
+    // ---- trait objects ----------------------------------------------------------------------------
+
+    private function vtableFor(TyDyn $dyn, Ty $concrete): int {
+        $key = $dyn->key . '|' . $concrete->key;
+        if (!isset($this->vtables[$key])) {
+            $this->vtables[$key] = $this->a->label();
+            $this->vtableQueue[] = [$dyn, $concrete, $this->vtables[$key]];
+        }
+        return $this->vtables[$key];
+    }
+
+    // [drop glue (RDI: the value) or 0, size, align, then each method of the
+    // trait and its supertraits for this type; 0 for those a trait object
+    // cannot call (generic methods)]
+    private function vtable(TyDyn $dyn, Ty $concrete, int $label): void {
+        $a = $this->a;
+        $a->bind($label);
+        $lay = $this->layout($concrete);
+        $a->dataLabel($this->needsDrop($concrete) ? $this->glueFor($concrete) : null);
+        $a->dataU64($lay->size);
+        $a->dataU64($lay->align);
+        foreach ($this->lower->vtableMethods($dyn->trait) as $fn) {
+            $entry = null;
+            if (!array_filter($fn->syn['generics'] ?? [], fn($g) => $g['k'] === 'TypeParam' || $g['k'] === 'ConstParam')) {
+                try {
+                    // the trait's own parameters are the object's; a supertrait's are not tracked yet
+                    $targs = $fn->parent === $dyn->trait ? array_map(fn($t) => $this->ty($t), $dyn->args) : [];
+                    [$def, $args] = $this->lower->resolveTraitCall($fn, [$concrete, ...$targs]);
+                    if (($def->syn['body'] ?? null) !== null) $entry = $this->instance($def, $args);
+                } catch (RustError) {
+                    $entry = null; // `where Self: Sized` methods and the like
+                }
+            }
+            $a->dataLabel($entry);
+        }
+    }
+
     // ---- constructors as functions ---------------------------------------------------------------
 
     // The function a tuple struct or tuple variant constructor is when used as
@@ -375,7 +428,7 @@ final class Backend {
         if ($d->kind === 'variant') {
             $a->load(Asm::RDI, Asm::RBP, 16);
             $a->movImm(Asm::RAX, $d->index);
-            $a->store(Asm::RDI, 0, Asm::RAX, 4);
+            $a->store(Asm::RDI, 0, Asm::RAX, $lay->tag);
         }
         $argOff = 24;
         foreach ($ft->params as $i => $pt) {
@@ -510,7 +563,7 @@ final class Backend {
                     if (!array_filter($tys, fn($ft) => $this->needsDrop($ft))) continue;
                     $next = $a->label();
                     $a->load(Asm::RAX, Asm::RBP, -8);
-                    $a->load(Asm::RAX, Asm::RAX, 0, 4);
+                    $a->load(Asm::RAX, Asm::RAX, 0, $lay->tag);
                     $a->cmpImm(Asm::RAX, $vi);
                     $a->jcc(Asm::NE, $next);
                     $fieldDrops($tys, $lay->variants[$vi]);
@@ -577,6 +630,20 @@ final class Backend {
                     $a->store(Asm::RDI, 8, Asm::RAX);
                 }
                 break;
+            case 'repeat':
+                // the element into the first slot, then copied forward over
+                // the rest (an overlapping byte copy repeats it)
+                $n = $t->n();
+                if ($n === 0) break;
+                $size = $this->layout($t->elem)->size;
+                $this->copyTo($rv[1], $t->elem);
+                if ($n > 1 && $size > 0) {
+                    $a->load(Asm::RSI, Asm::RSP, 0);
+                    $a->lea(Asm::RDI, Asm::RSI, $size);
+                    $a->movImm(Asm::RCX, ($n - 1) * $size);
+                    $a->repMovsb();
+                }
+                break;
             case 'len':
                 $this->len($rv[1]);
                 $a->load(Asm::RDI, Asm::RSP, 0);
@@ -629,7 +696,7 @@ final class Backend {
                 if ($d->kind === 'enum') {
                     $a->load(Asm::RDI, Asm::RSP, 0);
                     $a->movImm(Asm::RAX, $kind[2]);
-                    $a->store(Asm::RDI, 0, Asm::RAX, 4);
+                    $a->store(Asm::RDI, 0, Asm::RAX, $lay->tag);
                 }
                 break;
             case 'union':
@@ -657,15 +724,13 @@ final class Backend {
         $a = $this->a;
         $from = $op[0] === 'const' ? $this->ty($op[1]) : $this->placeTy($op[1]);
         // &[T; N] -> &[T]
-        // &T / *const T to &dyn Trait: the data pointer and a vtable (not
-        // generated yet: null, so a call through it would crash; the paths
-        // reached so far only pass it on to panics)
+        // &T / *const T to &dyn Trait: the data pointer and T's vtable for the trait
         if (($to instanceof TyRef || $to instanceof TyPtr) && $to->inner instanceof TyDyn
             && ($from instanceof TyRef || $from instanceof TyPtr) && !$this->isUnsized($from->inner)) {
             $this->load($op);
             $a->load(Asm::RDI, Asm::RSP, 0);
             $a->store(Asm::RDI, 0, Asm::RAX);
-            $a->movImm(Asm::RAX, 0);
+            $a->movLabel(Asm::RAX, $this->vtableFor($to->inner, $this->ty($from->inner)));
             $a->store(Asm::RDI, 8, Asm::RAX);
             return;
         }
@@ -692,10 +757,13 @@ final class Backend {
             return;
         }
         if ($from instanceof TyFnDef) {
-            $a->movLabel(Asm::RAX, $this->instance($from->def, array_map(fn($t) => $this->ty($t), $from->args)));
+            $fargs = array_map(fn($t) => $this->ty($t), $from->args);
+            // a trait method item (`Display::fmt`): the impl's function for these types
+            [$fdef, $fargs] = $from->def->parent?->kind === 'trait' ? $this->lower->resolveTraitCall($from->def, $fargs) : [$from->def, $fargs];
+            $a->movLabel(Asm::RAX, $this->instance($fdef, $fargs));
         } elseif ($from instanceof TyAdt) {
             $this->addr($op[1]);
-            $a->load(Asm::RAX, Asm::RAX, 0, 4);
+            $a->load(Asm::RAX, Asm::RAX, 0, $this->layout($from)->tag);
             $this->enumDiscriminantValue($from->def);
         } else {
             $this->load($op);
@@ -742,7 +810,7 @@ final class Backend {
         switch ($rv[0]) {
             case 'discr':
                 $this->addr($rv[1]);
-                $a->load(Asm::RAX, Asm::RAX, 0, 4);
+                $a->load(Asm::RAX, Asm::RAX, 0, $this->layout($this->placeTy($rv[1]))->tag);
                 return;
             case 'un':
                 $this->load($rv[2]);
@@ -996,23 +1064,50 @@ final class Backend {
             }
             return;
         }
+        // a trait method on `dyn Trait`: through the receiver's vtable, with
+        // the data pointer as the receiver
+        $dynSlot = null;
+        if ($callee[0] === 'method' && ($st = $this->ty($callee[2][0] ?? Ty::unit())) instanceof TyDyn) {
+            $dynSlot = array_search($callee[1], $this->lower->vtableMethods($st->trait), true);
+            if ($dynSlot === false) throw $this->ice("`{$callee[1]->name}` is not in the vtable of `$st`");
+            $rt = $ops ? $this->opTy($ops[0]) : null;
+            if (!($rt instanceof TyRef || $rt instanceof TyPtr) || $ops[0][0] === 'const') {
+                throw new RustError("calling `{$callee[1]->name}` on a `dyn` value that is not behind a pointer is not supported yet");
+            }
+        }
         $sizes = [];
         $total = 0;
-        foreach ($ops as $op) {
-            $s = self::alignUp($this->layout($this->opTy($op))->size, 8);
+        foreach ($ops as $i => $op) {
+            $s = $dynSlot !== null && $i === 0 ? 8 : self::alignUp($this->layout($this->opTy($op))->size, 8);
             $sizes[] = $total;
             $total += $s;
         }
         $pad = ($total + 8) % 16 === 0 ? 0 : 8;
         $a->subImm(Asm::RSP, $total + $pad);
         foreach ($ops as $i => $op) {
+            if ($dynSlot !== null && $i === 0) {
+                // the data half of the fat receiver
+                $this->addr($op[1]);
+                $a->load(Asm::RAX, Asm::RAX, 0);
+                $a->store(Asm::RSP, $sizes[0], Asm::RAX);
+                continue;
+            }
             $a->lea(Asm::RAX, Asm::RSP, $sizes[$i]);
             $a->push(Asm::RAX);
             $a->push(Asm::RAX);
             $this->copyTo($op, $this->opTy($op));
             $a->addImm(Asm::RSP, 16);
         }
-        if ($callee[0] === 'ptr' || $callee[0] === 'ptrat') {
+        if ($dynSlot !== null) {
+            $this->addr($ops[0][1]);
+            $a->load(Asm::RAX, Asm::RAX, 8);             // the vtable
+            $a->load(Asm::RAX, Asm::RAX, 8 * (3 + $dynSlot));
+            $a->push(Asm::RAX);
+            $this->addr($dest);
+            $a->pop(Asm::R11);
+            $a->push(Asm::RAX);
+            $a->callReg(Asm::R11);
+        } elseif ($callee[0] === 'ptr' || $callee[0] === 'ptrat') {
             $this->load($callee[1], Asm::RAX);
             if ($callee[0] === 'ptrat') $a->load(Asm::RAX, Asm::RAX, 0);
             $a->push(Asm::RAX);
@@ -1116,6 +1211,16 @@ final class Backend {
             case 'assert_inhabited':
             case 'assert_zero_valid':
             case 'assert_mem_uninitialized_valid':
+                return;
+            case 'ptr_guaranteed_cmp':
+                // at run time the addresses are known: 1 if equal, 0 if not (2: unknown)
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->pop(Asm::RCX);
+                $a->cmp(Asm::RAX, Asm::RCX);
+                $a->setcc(Asm::E, Asm::RAX);
+                $this->storeResult($dest);
                 return;
             case 'likely':
             case 'unlikely':

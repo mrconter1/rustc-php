@@ -21,6 +21,7 @@ class MacroRules {
     private const STEP_LIMIT = 200000;
 
     public ?string $file = null; // the file that defines it, for scoping
+    public ?string $crateName = null; // what `$crate` names when used from another crate (`core`)
 
     public function __construct(public string $name) {}
 
@@ -236,7 +237,7 @@ class MacroRules {
                     $out[] = $e[1];
                     break;
                 case 'crate':
-                    $out[] = new Token('IDENT', 'crate', 0, 0);
+                    $out[] = new Token('IDENT', $this->crateName ?? 'crate', 0, 0);
                     break;
                 case 'var':
                     $b = $this->lookup($binds, $e[1], $index);

@@ -60,6 +60,21 @@ class CrateExpander {
         foreach ($this->files as $path => $f) $this->collectMacros($f['ast']['items'], $f['tokens'], $path);
     }
 
+    // Macros another crate exports (core's `write!`, `matches!`, ...), for
+    // names this crate does not define and $except (those the compiler
+    // handles itself); `$crate` in them names that crate.
+    public function importMacros(array $defs, string $crate, array $except = []): void {
+        foreach ($defs as $name => $list) {
+            if (isset($this->macros[$name]) || in_array($name, $except, true)) continue;
+            foreach ($list as $def) {
+                $def = clone $def;
+                $def->crateName = $crate;
+                $def->file = null;
+                $this->macros[$name][] = $def;
+            }
+        }
+    }
+
     public function expandAll(): void {
         foreach ($this->files as $path => $f) {
             $this->contexts[$path] = $f['tokens'];

@@ -56,6 +56,14 @@ final class Pipeline {
         $x = new CrateExpander();
         $x->load($input);
         if ($x->load_errors) throw new RustError($x->load_errors[0]);
+        $core = getenv('RUSTC_PHP_CORE');
+        if ($core && !str_contains(file_get_contents($input), '#![no_core]')) {
+            // core's macro_rules (write!, matches!, ...); those the middle end
+            // implements itself stay its own
+            $x->importMacros(self::coreMacros($core), 'core', ['println', 'print', 'eprintln', 'eprint', 'panic', 'unreachable',
+                'todo', 'unimplemented', 'format_args', 'format_args_nl', 'const_format_args', 'asm', 'global_asm', 'assert',
+                'assert_eq', 'assert_ne']);
+        }
         $x->expandAll();
         $s = $x->stats;
         if ($s['no_rule'] || $s['bad_output'] || $s['bad_definition'] || $s['too_deep']) {
@@ -70,7 +78,6 @@ final class Pipeline {
         // RUSTC_PHP_CORE=<core/src/lib.rs>: the real core instead of our prelude.
         $prelude = null;
         $preludeTokens = [];
-        $core = getenv('RUSTC_PHP_CORE');
         if ($core && !self::hasInnerAttr($crate, $tokens, 'no_core')) {
             [$preludeTokens, $prelude] = self::loadCore($core);
         } elseif (!self::hasInnerAttr($crate, $tokens, 'no_core')) {
@@ -86,10 +93,24 @@ final class Pipeline {
         return [$r, new Lower($r, $tokens, $preludeTokens)];
     }
 
-    // core, expanded and parsed: [tokens, syntax tree]. Cached on disk, keyed
-    // by the contents of core's sources and of the front end itself (the
-    // expansion takes ~15 s; loading the cache a fraction of that).
-    private static function loadCore(string $core): array {
+    // core's macro definitions (name => [MacroRules]), cached next to its tokens.
+    private static function coreMacros(string $core): array {
+        $cache = self::coreCache($core) . '.macros';
+        if (is_file($cache)) {
+            $defs = @unserialize(file_get_contents($cache), ['allowed_classes' => ['MacroRules', 'Token']]);
+            if (is_array($defs)) return $defs;
+        }
+        $cx = new CrateExpander();
+        $cx->load($core);
+        $defs = array_diff_key($cx->macros, $cx->builtin_defs);
+        @file_put_contents($cache . '.tmp', serialize($defs));
+        @rename($cache . '.tmp', $cache);
+        return $defs;
+    }
+
+    // The cache file for core's expansion (tokens; macros beside it), keyed by
+    // the contents of core's sources and of the front end itself.
+    private static function coreCache(string $core): string {
         $dir = dirname(realpath($core));
         $h = hash_init('sha1');
         $it = new RecursiveIteratorIterator(new RecursiveDirectoryIterator(dirname($dir), FilesystemIterator::SKIP_DOTS));
@@ -101,7 +122,13 @@ final class Pipeline {
         foreach (['Lexer.php', 'Syntax/SynParser.php', 'Syntax/CrateExpander.php', 'Syntax/MacroRules.php', 'Middle/Pipeline.php'] as $src) {
             hash_update($h, (string)filemtime(__DIR__ . '/../' . $src));
         }
-        $cache = sys_get_temp_dir() . '/rustc-php-core-' . hash_final($h) . '.tokens';
+        return sys_get_temp_dir() . '/rustc-php-core-' . hash_final($h) . '.tokens';
+    }
+
+    // core, expanded and parsed: [tokens, syntax tree]. Cached on disk (the
+    // expansion takes ~15 s; loading the cache a fraction of that).
+    private static function loadCore(string $core): array {
+        $cache = self::coreCache($core);
         // compact rows [type, value, line, column, suffix, raw, invisible]:
         // unserializing 1.7M Token objects directly takes minutes
         $tokens = null;
