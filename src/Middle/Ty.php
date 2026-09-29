@@ -45,6 +45,11 @@ abstract class Ty {
         return false;
     }
 
+    public function hasProj(): bool {
+        foreach ($this->children() as $c) if ($c->hasProj()) return true;
+        return false;
+    }
+
     // ---- factories ----------------------------------------------------------
 
     public const INT_NAMES = ['i8', 'i16', 'i32', 'i64', 'i128', 'isize', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize'];
@@ -244,6 +249,8 @@ final class TyProj extends Ty {
     public function display(): string {
         return '<' . $this->self->display() . ' as ' . $this->trait->name . '>::' . $this->name;
     }
+
+    public function hasProj(): bool { return true; }
 
     public function children(): array { return [$this->self, ...$this->args]; }
 

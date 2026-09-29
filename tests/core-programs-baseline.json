@@ -9,6 +9,7 @@
     "float_ops",
     "float_printing",
     "floats",
+    "format_options",
     "formatting",
     "int_methods",
     "iter_adapters",

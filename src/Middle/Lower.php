@@ -3080,8 +3080,9 @@ final class Lower {
         $t = $rt;
         $found = null;
         for ($steps = 0; $steps < 16; $steps++) {
-            // a projection known by now (`<RangeFrom<usize> as SliceIndex<[u8]>>::Output`)
-            if ($t instanceof TyProj) $t = $this->inf->shallow($this->normalizeDeep($t, $this->inf));
+            // projections known by now, also inside (`&<usize as SliceIndex<[T]>>::Output`
+            // is `&T`: probing `&proj` would find `impl Pointer for &T` first)
+            if (($dt = $this->inf->deep($t))->hasProj()) $t = $this->inf->shallow($this->normalizeDeep($dt, $this->inf));
             // by value
             $found = $this->findMethod($t, $e['name'], ['value']);
             if ($found !== null) { $adj = 'value'; break; }
@@ -4217,27 +4218,83 @@ final class Lower {
         $strs = [];
         $argv = [];
         $scope = [];
+        $places = [];
+        $formatted = false;
         $lit = null;
         foreach ($pieces as $p) {
             if (is_string($p)) { $lit = ($lit ?? '') . $p; continue; }
             [$op, $spec] = $p;
-            if (!isset($ctor[$spec])) throw $this->err("The format spec `{:$spec}` is not supported by the new pipeline yet", $node);
+            $f = self::parseFmtSpec($spec);
+            if ($f === null || !isset($ctor[$f['ty']])) throw $this->err("The format spec `{:$spec}` is not supported by the new pipeline yet", $node);
             $strs[] = $lit ?? '';
             $lit = null;
             $name = '__fmt_arg' . $this->fmtArgN++;
             $scope[$name] = $this->opPlace($this->operandOf($op))->local;
-            $argv[] = "::core::fmt::rt::Argument::{$ctor[$spec]}($name)";
+            $argv[] = "::core::fmt::rt::Argument::{$ctor[$f['ty']]}($name)";
+            $count = fn(?int $n) => $n === null ? '::core::fmt::rt::Count::Implied' : "::core::fmt::rt::Count::Is($n)";
+            $places[] = '::core::fmt::rt::Placeholder::new(' . (count($argv) - 1) . ', ' . self::rustChar($f['fill']) . ', ::core::fmt::rt::Alignment::'
+                . $f['align'] . ', ' . $f['flags'] . 'u32, ' . $count($f['prec']) . ', ' . $count($f['width']) . ')';
+            if ($f['fill'] !== ' ' || $f['align'] !== 'Unknown' || $f['flags'] || $f['width'] !== null || $f['prec'] !== null) $formatted = true;
         }
         if ($lit !== null) $strs[] = $lit;
         $pieceText = '&[' . implode(', ', array_map([self::class, 'rustStr'], $strs)) . ']';
-        $src = $argv ? "::core::fmt::Arguments::new_v1($pieceText, &[" . implode(', ', $argv) . '])'
-            : "::core::fmt::Arguments::new_const($pieceText)";
+        $src = match (true) {
+            // width, fill, precision, flags: a placeholder per argument
+            $formatted => "::core::fmt::Arguments::new_v1_formatted($pieceText, &[" . implode(', ', $argv) . '], &['
+                . implode(', ', $places) . '], unsafe { ::core::fmt::rt::UnsafeArg::new() })',
+            (bool)$argv => "::core::fmt::Arguments::new_v1($pieceText, &[" . implode(', ', $argv) . '])',
+            default => "::core::fmt::Arguments::new_const($pieceText)",
+        };
         $this->scopes[] = $scope;
         try {
             return $this->expr($this->parseExpr((new Lexer($src))->tokenize(), $node));
         } finally {
             array_pop($this->scopes);
         }
+    }
+
+    // `[[fill]align][sign]['#']['0'][width]['.' precision][type]` of a format
+    // placeholder; null for what is not supported (`name$` / `*` counts).
+    private static function parseFmtSpec(string $spec): ?array {
+        $f = ['fill' => ' ', 'align' => 'Unknown', 'flags' => 0, 'width' => null, 'prec' => null, 'ty' => ''];
+        $aligns = ['<' => 'Left', '>' => 'Right', '^' => 'Center'];
+        $i = 0;
+        $n = strlen($spec);
+        // a fill character (possibly multi-byte UTF-8) before an alignment
+        $clen = $n ? (ord($spec[0]) < 0x80 ? 1 : (ord($spec[0]) < 0xE0 ? 2 : (ord($spec[0]) < 0xF0 ? 3 : 4))) : 0;
+        if ($n > $clen && isset($aligns[$spec[$clen]])) {
+            $f['fill'] = substr($spec, 0, $clen);
+            $f['align'] = $aligns[$spec[$clen]];
+            $i = $clen + 1;
+        } elseif ($n && isset($aligns[$spec[0]])) {
+            $f['align'] = $aligns[$spec[0]];
+            $i = 1;
+        }
+        if ($i < $n && $spec[$i] === '+') { $f['flags'] |= 1; $i++; }
+        elseif ($i < $n && $spec[$i] === '-') { $f['flags'] |= 2; $i++; }
+        if ($i < $n && $spec[$i] === '#') { $f['flags'] |= 4; $i++; }
+        if ($i < $n && $spec[$i] === '0' && !($i + 1 < $n && $spec[$i + 1] === '$')) { $f['flags'] |= 8; $i++; }
+        $digits = function () use ($spec, $n, &$i): ?int {
+            $s = $i;
+            while ($i < $n && ctype_digit($spec[$i])) $i++;
+            return $i > $s ? (int)substr($spec, $s, $i - $s) : null;
+        };
+        $f['width'] = $digits();
+        if ($i < $n && $spec[$i] === '.') {
+            $i++;
+            $f['prec'] = $digits();
+            if ($f['prec'] === null) return null; // `.*`, `.name$`
+        }
+        if ($i < $n && $spec[$i] === '$') return null;
+        $ty = substr($spec, $i);
+        if ($ty === 'x?') { $f['flags'] |= 16; $ty = '?'; }
+        elseif ($ty === 'X?') { $f['flags'] |= 32; $ty = '?'; }
+        $f['ty'] = $ty;
+        return $f;
+    }
+
+    private static function rustChar(string $c): string {
+        return match ($c) { "'" => "'\\''", '\\' => "'\\\\'", "\n" => "'\\n'", "\t" => "'\\t'", default => "'$c'" };
     }
 
     // A Rust string literal holding $s.
