@@ -1878,6 +1878,132 @@ final class Backend {
             $this->storeResult($dest, true);
             return true;
         }
+        if (in_array($name, ['ctpop', 'ctlz', 'ctlz_nonzero', 'cttz', 'cttz_nonzero'], true)) {
+            $this->load128($ops[0]);
+            $loop = $a->label();
+            $done = $a->label();
+            if ($name === 'ctpop') {
+                // clear the lowest set bit of each word until none is left
+                $a->movImm(Asm::R9, 0);
+                foreach ([Asm::RAX, Asm::RDX] as $w) {
+                    $l = $a->label();
+                    $e = $a->label();
+                    $a->bind($l);
+                    $a->test($w, $w);
+                    $a->jcc(Asm::E, $e);
+                    $a->movRR(Asm::R10, $w);
+                    $a->subImm(Asm::R10, 1);
+                    $a->and($w, Asm::R10);
+                    $a->addImm(Asm::R9, 1);
+                    $a->jmp($l);
+                    $a->bind($e);
+                }
+                $a->movRR(Asm::RAX, Asm::R9);
+            } elseif (str_starts_with($name, 'ctlz')) {
+                // 128 minus the bit length: of the high word (+ 64) if any, else of the low one
+                $low = $a->label();
+                $a->movImm(Asm::R9, 0);
+                $a->test(Asm::RDX, Asm::RDX);
+                $a->jcc(Asm::E, $low);
+                $a->movImm(Asm::R9, 64);
+                $a->movRR(Asm::RAX, Asm::RDX);
+                $a->bind($low);
+                $a->bind($loop);
+                $a->test(Asm::RAX, Asm::RAX);
+                $a->jcc(Asm::E, $done);
+                $this->shift1(false);
+                $a->addImm(Asm::R9, 1);
+                $a->jmp($loop);
+                $a->bind($done);
+                $a->movImm(Asm::RAX, 128);
+                $a->sub(Asm::RAX, Asm::R9);
+            } else {
+                // the trailing zeros of the low word, or 64 + those of the high one
+                $low = $a->label();
+                $a->movImm(Asm::R9, 0);
+                $a->test(Asm::RAX, Asm::RAX);
+                $a->jcc(Asm::NE, $low);
+                $a->movImm(Asm::R9, 64);
+                $a->movRR(Asm::RAX, Asm::RDX);
+                $a->bind($low);
+                $a->bind($loop);
+                $a->cmpImm(Asm::R9, 128);
+                $a->jcc(Asm::E, $done);
+                $a->movRR(Asm::R10, Asm::RAX);
+                $a->andImm(Asm::R10, 1);
+                $a->jcc(Asm::NE, $done);
+                $this->shift1(false);
+                $a->addImm(Asm::R9, 1);
+                $a->jmp($loop);
+                $a->bind($done);
+                $a->movRR(Asm::RAX, Asm::R9);
+            }
+            $a->movImm(Asm::RDX, 0);
+            $this->storeResult($dest, true);
+            return true;
+        }
+        if ($name === 'rotate_left' || $name === 'rotate_right') {
+            // (x << n) | (x >> (128 - n)), n taken modulo 128 (n is a u128 too)
+            $this->load128($ops[1]);
+            $a->andImm(Asm::RAX, 127);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->load128($ops[0]);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::RCX);
+            $done = $a->label();
+            $a->test(Asm::RCX, Asm::RCX);
+            $a->jcc(Asm::E, $done);
+            $left = $name === 'rotate_left';
+            $a->push(Asm::RCX);
+            $a->push(Asm::RDX);
+            $a->push(Asm::RAX);
+            $this->shift128($left, false);
+            $a->movRR(Asm::R12, Asm::RAX);
+            $a->movRR(Asm::R13, Asm::RDX);
+            $a->pop(Asm::RAX);
+            $a->pop(Asm::RDX);
+            $a->pop(Asm::R9);
+            $a->movImm(Asm::RCX, 128);
+            $a->sub(Asm::RCX, Asm::R9);
+            $this->shift128(!$left, false);
+            $a->or(Asm::RAX, Asm::R12);
+            $a->or(Asm::RDX, Asm::R13);
+            $a->bind($done);
+            $this->storeResult($dest, true);
+            return true;
+        }
+        if ($name === 'saturating_add' || $name === 'saturating_sub') {
+            $this->load128($ops[1]);
+            $a->push(Asm::RDX);
+            $a->push(Asm::RAX);
+            $this->load128($ops[0]);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::R8);
+            $add = $name === 'saturating_add';
+            if ($add) { $a->add(Asm::RAX, Asm::RCX); $a->adc(Asm::RDX, Asm::R8); }
+            else { $a->sub(Asm::RAX, Asm::RCX); $a->sbb(Asm::RDX, Asm::R8); }
+            $done = $a->label();
+            $a->jcc($t->signed ? Asm::NO : Asm::AE, $done);
+            if (!$t->signed) {
+                $a->movImm(Asm::RAX, $add ? -1 : 0);
+                $a->movImm(Asm::RDX, $add ? -1 : 0);
+            } else {
+                // towards the side y pushed it: MAX if y >= 0 when adding (< 0 when subtracting)
+                $max = $a->label();
+                $a->test(Asm::R8, Asm::R8);
+                $a->jcc($add ? Asm::NS : Asm::S, $max);
+                $a->movImm(Asm::RAX, 0);
+                $a->movImm(Asm::RDX, PHP_INT_MIN);
+                $a->jmp($done);
+                $a->bind($max);
+                $a->movImm(Asm::RAX, -1);
+                $a->movImm(Asm::RDX, PHP_INT_MAX);
+            }
+            $a->bind($done);
+            $this->storeResult($dest, true);
+            return true;
+        }
         if ($name === 'add_with_overflow' || $name === 'sub_with_overflow') {
             // (the wrapped result, whether it overflowed)
             $this->load128($ops[1]);

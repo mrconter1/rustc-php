@@ -12,6 +12,7 @@
     "format_options",
     "formatting",
     "int128",
+    "int128_bits",
     "int_methods",
     "iter_adapters",
     "iter_more",
