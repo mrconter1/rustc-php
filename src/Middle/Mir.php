@@ -27,6 +27,7 @@ require_once __DIR__ . '/Ty.php';
 //             ['switch', Operand, [[int, bb], ...], bb otherwise]
 //             ['call', Callee, [Operand], Place dest, bb next]
 //             ['return'] | ['unreachable'] | ['panic', message]
+//             ['drop', Place, bb next]         runs the value's destructor if it is still there
 //   Callee    ['fn', Def, [Ty]]                  a known function with its generic arguments
 //             ['method', Def trait fn, Ty self, [Ty]]  a trait method, picked per type at code generation
 //             ['intrinsic', name]              print_*, exit, ...
@@ -135,6 +136,7 @@ final class Body {
             'call' => "{$t[3]} = " . self::calleeText($t[1]) . '(' . implode(', ', array_map([self::class, 'operandText'], $t[2])) . ") -> bb{$t[4]}",
             'return' => 'return',
             'unreachable' => 'unreachable',
+            'drop' => "drop({$t[1]}) -> bb{$t[2]}",
             'panic' => "panic({$t[1]})",
         };
     }

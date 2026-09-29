@@ -28,7 +28,7 @@ final class Lower {
     private Infer $inf;
     private int $bb;
     private bool $dead = false;
-    private array $scopes = [];     // [name => local id] innermost last
+    private array $scopes = [];     // [name => local id] innermost last; "\0" => the locals it owns, dropped at its end
     private array $loops = [];      // [label, break bb, continue bb, result local|null]
     private Def $fn;
     private Def $scopeDef;          // module or block scope names resolve in
@@ -38,6 +38,7 @@ final class Lower {
     private array $opaqueSyn = [];      // fn id => k => [bounds syntax, env]
     public array $opaqueConcrete = [];  // fn id => k => the Ty the body returns
     private array $opaqueVars = [];     // k => inference variable, in the defining body
+    private array $opaqueOfVar = [];    // that variable's id => the TyOpaque it stands for
     public array $closureInfo = [];     // closure def id => ['nparent' => generic args before the captures]
     private array $closureSigs = [];    // closure def id => ['params' => [Ty], 'ret' => Ty]
     private array $closureBodies = [];  // closures of the body being lowered (finished with it)
@@ -96,6 +97,15 @@ final class Lower {
         if ($path === null || $path['k'] !== 'Path') return null;
         $names = array_map(fn($s) => $s['name'], $path['segs']);
         $res = $this->r->resolvePath($names, 'types', $env['scope'] ?? $this->scopeDef ?? $this->r->root);
+        if ($res !== null && !$res[1] && $res[0]->kind === 'traitalias') {
+            // a trait alias stands for its (first) bound, `Name = T` included
+            foreach ($res[0]->syn['bounds'] as $b) {
+                if ($b['k'] !== 'TraitBound' || $b['maybe']) continue;
+                $aenv = $this->envFor($res[0]);
+                return $this->traitRef($b['path'], $aenv, $node, $boundSelf);
+            }
+            return null;
+        }
         if ($res === null || $res[1] || $res[0]->kind !== 'trait') return null;
         $args = [];
         $eqs = [];
@@ -107,6 +117,7 @@ final class Lower {
         foreach ($last['args'] ?? [] as $a) {
             if ($a['k'] === 'TypeArg') $args[] = $this->lowerTy($a['type'], $env);
             if ($a['k'] === 'AssocEq') $eqs[$a['name']] = $this->lowerTy($a['type'], $env);
+            if ($a['k'] === 'AssocBound') $abounds[$a['name']] = [$a['bounds'], $env];
         }
         // trait parameters left out take their defaults (`Add<Rhs = Self>`)
         foreach ($res[0]->syn['generics'] ?? [] as $i => $g) {
@@ -116,7 +127,7 @@ final class Lower {
                 $args[$i] = Ty::subst($d, [$res[0]->id . ':-1' => $boundSelf ?? $env['self'] ?? $this->selfParam($res[0])]);
             }
         }
-        return [$res[0], $args, $eqs];
+        return [$res[0], $args, $eqs, $abounds ?? []];
     }
 
     // `Self` inside a trait: a generic parameter of the trait.
@@ -261,6 +272,8 @@ final class Lower {
     // ---- generics and signatures ------------------------------------------------------
 
     // [name => TyParam] for the item and its enclosing impl, and `Self`.
+    private array $loweringSelf = []; // impl id => its self type is being lowered
+
     private function envFor(Def $d): array {
         $params = [];
         $self = null;
@@ -276,7 +289,19 @@ final class Lower {
         $env = ['params' => $params, 'consts' => $consts ?? [], 'self' => null, 'infer' => null, 'scope' => $d->scope()];
         foreach ($chain as $x) {
             if ($x->kind === 'impl') {
-                $env['self'] = $this->implSelf[$x->id] ?? $this->lowerTy($x->syn['self'], $env);
+                // the self type may name the impl's parameters' associated types
+                // (`impl<R: Try> ControlFlow<R, R::Output>`), whose bounds need
+                // this env: while it is being lowered, without Self
+                if (!isset($this->implSelf[$x->id]) && !isset($this->loweringSelf[$x->id])) {
+                    $this->loweringSelf[$x->id] = true;
+                    try {
+                        $env['self'] = $this->lowerTy($x->syn['self'], $env);
+                    } finally {
+                        unset($this->loweringSelf[$x->id]);
+                    }
+                } else {
+                    $env['self'] = $this->implSelf[$x->id] ?? null;
+                }
                 $env['impl'] = $x;
             }
             if ($x->kind === 'trait') $env['self'] = $this->selfParam($x);
@@ -414,7 +439,7 @@ final class Lower {
             if (count($path['segs']) !== 1) throw $this->err('This qualified path is not supported yet', $node);
             $name = $path['segs'][0]['name'];
             if ($path['trait'] !== null) {
-                $tr = $this->traitRef($path['trait'], $env, $node) ?? throw $this->err('cannot find trait in this scope', $node);
+                $tr = $this->traitRef($path['trait'], $env, $node, $self) ?? throw $this->err('cannot find trait in this scope', $node);
                 return $this->normalize(Ty::proj($tr[0], $self, $tr[1], $name), $env['infer'] ?? new Infer());
             }
             return $this->assocType($self, $name, $env, $node);
@@ -457,6 +482,13 @@ final class Lower {
                 if ($n === 'bool') return Ty::bool();
                 if ($n === 'char') return Ty::char();
                 if ($n === 'str') return Ty::str();
+            }
+            // a generic argument naming a const (`as_chunks::<N>()`): a const argument
+            if (!isset(end($segs)['args'])) {
+                $v = $this->r->resolvePath(array_map(fn($s) => $s['name'], $segs), 'values', $scope);
+                if ($v !== null && !$v[1] && $v[0]->kind === 'const') {
+                    return $this->arrayLen(['k' => 'PathExpr', 'path' => $path, 'l' => $node['l'] ?? 0, 'span' => $node['span'] ?? [0, 0]], $env);
+                }
             }
             throw $this->err('cannot find type `' . implode('::', array_map(fn($s) => $s['name'], $segs)) . '` in this scope', $node);
         }
@@ -649,6 +681,7 @@ final class Lower {
         $this->loops = [];
         $this->dead = false;
         $this->opaqueVars = [];
+        $this->opaqueOfVar = [];
         $ret = $this->revealOwn($sig['ret'], $f);
         $sig['ret'] = $ret;
         $this->body->newLocal($ret, 'return');
@@ -659,9 +692,11 @@ final class Lower {
             if ($p['k'] === 'SelfParam') {
                 $l = $this->body->newLocal($ty, 'self', $p['mut'] && !$p['ref']);
                 $this->scopes[0]['self'] = $l;
+                $this->scopes[0]["\0"][] = $l;
             } elseif ($p['pat']['k'] === 'IdentPat' && $p['pat']['sub'] === null && !$p['pat']['ref']) {
                 $l = $this->body->newLocal($ty, $p['pat']['name'], $p['pat']['mut']);
                 $this->scopes[0][$p['pat']['name']] = $l;
+                $this->scopes[0]["\0"][] = $l;
             } else {
                 $l = $this->body->newLocal($ty, null);
                 $patterned[] = [$p['pat'], $l, $ty];
@@ -672,6 +707,7 @@ final class Lower {
         $v = $this->isConstItem($f) ? $this->expr($f->syn['value'], $sig['ret']) : $this->block($f->syn['body'], $sig['ret']);
         if (!$this->dead) {
             $this->coerceInto(new Place(0), $v, $sig['ret'], $f->syn['body'] ?? $f->syn['value']);
+            $this->dropScopesFrom(0);
             $this->term(['return']);
         }
         $this->finish();
@@ -681,7 +717,13 @@ final class Lower {
 
     // Replaces this function's own opaque return types by inference variables.
     private function revealOwn(Ty $t, Def $f): Ty {
-        if ($t instanceof TyOpaque && $t->fn === $f) return $this->opaqueVars[$t->k] ??= $this->inf->fresh();
+        if ($t instanceof TyOpaque && $t->fn === $f) {
+            if (!isset($this->opaqueVars[$t->k])) {
+                $this->opaqueVars[$t->k] = $this->inf->fresh();
+                $this->opaqueOfVar[$this->opaqueVars[$t->k]->id] = $t;
+            }
+            return $this->opaqueVars[$t->k];
+        }
         if (!$t->children()) return $t;
         return $t->map(fn(Ty $c) => $this->revealOwn($c, $f));
     }
@@ -743,6 +785,18 @@ final class Lower {
                 if ($b['k'] !== 'TraitBound') continue;
                 $tr = $this->traitRef($b['path'], $ienv, $item->syn);
                 if ($tr !== null) $out[] = [$tr[0], array_map(fn($a) => Ty::subst($a, $map), $tr[1]), array_map(fn($a) => Ty::subst($a, $map), $tr[2] ?? [])];
+            }
+        }
+        // `P: Pattern<'a, Searcher: DoubleEndedSearcher<'a>>`
+        if ($p->self instanceof TyParam) {
+            foreach ([...$this->boundsOf($p->self), ...$this->fnWhereBounds($p->self)] as $b) {
+                if ($b[0] !== $p->trait || !isset($b[3][$p->name])) continue;
+                [$bs, $benv] = $b[3][$p->name];
+                foreach ($bs as $bb) {
+                    if ($bb['k'] !== 'TraitBound') continue;
+                    $tr = $this->traitRef($bb['path'], $benv, null, $p);
+                    if ($tr !== null) $out[] = $tr;
+                }
             }
         }
         for ($d = $this->fn ?? null; $d !== null && !in_array($d->kind, ['mod', 'block'], true); $d = $d->parent) {
@@ -831,6 +885,7 @@ final class Lower {
             foreach ($b->stmts as $k => $s) $b->stmts[$k] = $this->settleMoves($this->mapTys($s, $deep));
             if ($b->term === null) $b->term = ['unreachable'];
             $b->term = $this->settleMoves($this->mapTys($b->term, $deep));
+            if ($b->term[0] === 'drop' && $this->isCopy($this->body->placeTy($b->term[1]))) $b->term = ['goto', $b->term[2]];
         }
     }
 
@@ -918,7 +973,14 @@ final class Lower {
                 foreach ($t->args as $arg) if (!$this->isCopy($arg)) return false;
                 return true;
             }
-            return $this->implements($t, $copy, [], $this->inf);
+            // a question, not a constraint: the impl it finds must not fix
+            // inference variables (`Iter<{integer}>` is not `Iter<usize>`)
+            $ok = false;
+            $this->inf->probe(function () use ($t, $copy, &$ok) {
+                $ok = $this->implements($t, $copy, [], $this->inf);
+                return false;
+            });
+            return $ok;
         }
         if ($t instanceof TyAdt) {
             // #[derive(Copy)] adds `T: Copy` for every parameter
@@ -1072,7 +1134,7 @@ final class Lower {
                     throw $this->err("The statement {$s['k']} is not supported yet", $s);
             }
         }
-        array_pop($this->scopes);
+        $this->popScope($value);
         $this->scopeDef = $savedScope;
         if ($value === null) $value = $this->dead ? ['const', Ty::never(), null] : $this->unit();
         return $value;
@@ -1119,6 +1181,50 @@ final class Lower {
 
     private function declare(string $name, int $local): void {
         $this->scopes[count($this->scopes) - 1][$name] = $local;
+        $this->scopes[count($this->scopes) - 1]["\0"][] = $local;
+    }
+
+    // Ends the innermost scope: its locals are dropped, last declared first.
+    // A block's value that reads them is moved out before.
+    private function popScope(?array &$value = null): void {
+        $scope = array_pop($this->scopes);
+        if ($this->dead || !$this->hasDroppable($scope)) return;
+        if ($value !== null && ($value[0] === 'copy' || $value[0] === 'move')) {
+            $t = $this->temp($this->opTy($value));
+            $this->assign($t, ['use', $value]);
+            $value = $this->use($t);
+        }
+        $this->dropLocals($scope);
+    }
+
+    // Drops the locals of every scope from $depth outwards (return, break,
+    // continue), innermost first; the scopes stay.
+    private function dropScopesFrom(int $depth): void {
+        for ($i = count($this->scopes) - 1; $i >= $depth; $i--) $this->dropLocals($this->scopes[$i]);
+    }
+
+    private function hasDroppable(array $scope): bool {
+        foreach ($scope["\0"] ?? [] as $l) if (!$this->trivialDrop($this->body->locals[$l]->ty)) return true;
+        return false;
+    }
+
+    private function dropLocals(array $scope): void {
+        foreach (array_reverse($scope["\0"] ?? []) as $l) {
+            if ($this->dead) return;
+            if ($this->trivialDrop($this->body->locals[$l]->ty)) continue;
+            $next = $this->body->newBlock();
+            $this->term(['drop', new Place($l), $next]);
+            $this->bb = $next;
+        }
+    }
+
+    // Types that never need dropping, whatever the generic arguments.
+    private function trivialDrop(Ty $t): bool {
+        $t = $this->inf->shallow($t);
+        if ($t instanceof TyTuple) { foreach ($t->elems as $e) if (!$this->trivialDrop($e)) return false; return true; }
+        if ($t instanceof TyArray) return $this->trivialDrop($t->elem);
+        return $t instanceof TyInt || $t instanceof TyFloat || $t instanceof TyBool || $t instanceof TyChar || $t instanceof TyNever
+            || $t instanceof TyRef || $t instanceof TyPtr || $t instanceof TyFnDef || $t instanceof TyFnPtr;
     }
 
     // A local's place: a local of this body, or inside a closure a captured
@@ -1154,7 +1260,14 @@ final class Lower {
                 $want = $expect !== null ? $this->inf->shallow($expect) : null;
                 foreach ($e['elems'] as $i => $el) {
                     $hint = $want instanceof TyTuple ? ($want->elems[$i] ?? null) : null;
-                    $ops[] = $this->operandOf($this->expr($el, $hint));
+                    $op = $this->operandOf($this->expr($el, $hint));
+                    // an element is a coercion site: `(&[], x)` as `(&[T], _)`
+                    if ($hint !== null && $this->inf->shallow($hint) instanceof TyRef && !$this->dead) {
+                        $tmp = $this->temp($hint);
+                        $this->coerceInto($tmp, $op, $hint, $el);
+                        $op = $this->use($tmp);
+                    }
+                    $ops[] = $op;
                 }
                 $ty = Ty::tuple(array_map(fn($o) => $this->opTy($o), $ops));
                 $t = $this->temp($ty);
@@ -1190,11 +1303,13 @@ final class Lower {
                 $ret = $this->body->locals[0]->ty;
                 $v = $e['value'] !== null ? $this->expr($e['value'], $ret) : $this->unit();
                 $this->coerceInto(new Place(0), $v, $ret, $e);
+                if (!$this->dead) $this->dropScopesFrom(0);
                 $this->diverge(['return']);
                 return ['const', Ty::never(), null];
             case 'Break': return $this->breakExpr($e);
             case 'Continue':
                 $loop = $this->findLoop($e['label'], $e, true);
+                $this->dropScopesFrom($loop['depth']);
                 $this->diverge(['goto', $loop[2]]);
                 return ['const', Ty::never(), null];
             case 'Call': return $this->call($e, $expect);
@@ -1364,7 +1479,7 @@ final class Lower {
             $self = $this->lowerTy($path['self'], $this->env);
             $seg = $path['segs'][0];
             if ($path['trait'] === null) return $this->assocValue($self, $seg, $node);
-            $tr = $this->traitRef($path['trait'], $this->env, $node) ?? throw $this->err('cannot find trait in this scope', $node);
+            $tr = $this->traitRef($path['trait'], $this->env, $node, $self) ?? throw $this->err('cannot find trait in this scope', $node);
             $item = $tr[0]->assoc[$seg['name']] ?? throw $this->err("cannot find `{$seg['name']}` in trait `{$tr[0]->name}`", $node);
             $fnArgs = [];
             foreach ($seg['args'] ?? [] as $a) if ($a['k'] === 'TypeArg') $fnArgs[] = $this->lowerTy($a['type'], $this->env);
@@ -1608,7 +1723,7 @@ final class Lower {
                 throw $this->err('type `' . $this->inf->deep($t) . '` cannot be dereferenced', $e);
             case 'Field':
                 $p = $this->autoderef($this->placeOrTemp($e['expr'], null));
-                $t = $this->inf->shallow($this->body->placeTy($p));
+                $t = $this->resolvedTy($this->body->placeTy($p));
                 if ($t instanceof TyTuple && ctype_digit($e['name'])) {
                     $i = (int)$e['name'];
                     if (!isset($t->elems[$i])) throw $this->err("no field `$i` on type `$t`", $e);
@@ -1685,7 +1800,9 @@ final class Lower {
         // is coerced (&[_; 0] to &[T], &X to &dyn Trait)
         $unsized = $expect !== null && (($x = $this->inf->shallow($expect)) instanceof TySlice || $x instanceof TyStr || $x instanceof TyDyn);
         $op = $this->expr($e, $unsized ? null : $expect);
-        $t = $this->temp($unsized ? $this->opTy($op) : ($expect ?? $this->opTy($op)));
+        // the expectation is a hint: the temporary has the value's own type
+        // (`&v.get_unchecked(i)` against `&T` holds a `&T`, coerced after)
+        $t = $this->temp($this->opTy($op));
         $this->coerceInto($t, $op, $this->body->placeTy($t), $e);
         return $t;
     }
@@ -1693,7 +1810,7 @@ final class Lower {
     // Follows references and boxes (field access and indexing see through them).
     private function autoderef(Place $p): Place {
         while (true) {
-            $t = $this->inf->shallow($this->body->placeTy($p));
+            $t = $this->resolvedTy($this->body->placeTy($p));
             if (!$t instanceof TyRef && !$this->isLang($t, 'Box')) return $p;
             $p = $this->derefStep($p, $t, null)[0];
         }
@@ -1796,7 +1913,7 @@ final class Lower {
     private function binOp(string $op, array $a, array $b, Ty $at, Ty $bt, array $e): array {
         $cmp = in_array($op, ['==', '!=', '<', '<=', '>', '>='], true);
         $shift = $op === '<<' || $op === '>>';
-        $sa = $this->inf->shallow($at);
+        $sa = $this->resolvedTy($at);
         // comparing references compares what they point to
         if ($cmp && $sa instanceof TyRef) {
             $sb = $this->inf->shallow($bt);
@@ -1806,9 +1923,20 @@ final class Lower {
                 return $this->binOp($op, $this->use($pa), $this->use($pb), $sa->inner, $sb->inner, $e);
             }
         }
-        $sb0 = $this->inf->shallow($bt);
+        $sb0 = $this->resolvedTy($bt);
+        // `&x * y`, `&x * &y` on primitives: core's forwarding impls are the
+        // builtin operator on the values
+        if (!$cmp && $sa instanceof TyRef && $this->isPrimOperand($this->inf->shallow($sa->inner))
+            && ($this->isPrimOperand($sb0) || ($sb0 instanceof TyRef && $this->isPrimOperand($this->inf->shallow($sb0->inner))))) {
+            return $this->binOp($op, $this->use($this->opPlace($a)->project('deref', null, $sa->inner)), $b, $sa->inner, $bt, $e);
+        }
         // `x + &y` (i32 + &i32): core's forwarding impls, through the trait
         $mixed = $this->isPrimOperand($sa) && $sb0 instanceof TyRef && !$cmp;
+        // with a primitive behind the reference, those impls are the builtin
+        // operator on the value (and keep `{integer} + &{integer}` inferable)
+        if ($mixed && $this->isPrimOperand($this->inf->shallow($sb0->inner))) {
+            return $this->binOp($op, $a, $this->use($this->opPlace($b)->project('deref', null, $sb0->inner)), $at, $sb0->inner, $e);
+        }
         if (($mixed || (!$this->isPrimOperand($sa) && !($sa instanceof TyInfer))) && !($sa instanceof TyPtr && $cmp)
             && !($sa instanceof TyTuple && $sa->isUnit() && $cmp)
             && !($sa instanceof TyRef && $this->inf->shallow($sa->inner) instanceof TyStr && $cmp)) {
@@ -1816,7 +1944,7 @@ final class Lower {
             if ($via !== null) return $via;
         }
         if (!$shift) $this->unifyOrFail($at, $bt, $e);
-        $t = $this->inf->shallow($at);
+        $t = $this->resolvedTy($at);
         $scalar = $t instanceof TyInt || ($t instanceof TyInfer && $t->int) || $t instanceof TyBool || $t instanceof TyChar
             || $t instanceof TyFloat || ($t instanceof TyInfer && !$cmp);
         if ($t instanceof TyFloat && $shift) throw $this->err("no implementation for `$t $op " . $this->inf->deep($bt) . "`", $e);
@@ -1846,6 +1974,12 @@ final class Lower {
         $res = $this->temp($cmp ? Ty::bool() : $at);
         $this->assign($res, ['bin', $op, $a, $b]);
         return ['copy', $res];
+    }
+
+    // A type with its variable followed and a projection normalized, if it can be.
+    private function resolvedTy(Ty $t): Ty {
+        $t = $this->inf->shallow($t);
+        return $t instanceof TyProj ? $this->inf->shallow($this->normalize($t, $this->inf)) : $t;
     }
 
     private function isPrimOperand(Ty $t): bool {
@@ -1953,7 +2087,9 @@ final class Lower {
         $shift = $bin === '<<' || $bin === '>>';
         $b = $this->operandOf($this->expr($e['rhs'], $shift ? null : $pt));
         $spt = $this->inf->shallow($pt);
-        $rhsRef = $this->inf->shallow($this->opTy($b)) instanceof TyRef; // `total += &x`
+        $rt = $this->resolvedTy($this->opTy($b));
+        // `total += &x`: the trait, unless a primitive is behind the reference (binOp derefs it)
+        $rhsRef = $rt instanceof TyRef && !$this->isPrimOperand($this->inf->shallow($rt->inner));
         if ((!$this->isPrimOperand($spt) && !$spt instanceof TyInfer) || ($rhsRef && $this->r->langItems !== [])) {
             [$lang, $method] = self::OP_TRAITS[$bin];
             $trait = $this->r->langItems[$lang . '_assign'] ?? null;
@@ -1970,7 +2106,7 @@ final class Lower {
         $this->checkAssignable($p, $e);
         $cur = $this->temp($pt);
         $this->assign($cur, ['use', ['copy', $p]]);
-        $res = $this->binOp($bin, ['copy', $cur], $b, $pt, $this->opTy($b), $e);
+        $res = $this->binOp($bin, ['copy', $cur], $b, $pt, $rt, $e);
         $this->assign($p, ['use', $res]);
         return $this->unit();
     }
@@ -2068,8 +2204,8 @@ final class Lower {
         $this->dead = false;
         $v = $this->block($e['then'], $resTy);
         $thenDead = $this->dead;
-        if (!$thenDead) { $this->coerceInto($res, $v, $resTy, $e['then']); $this->term(['goto', $join]); }
-        array_pop($this->scopes);
+        if (!$thenDead) { $this->coerceInto($res, $v, $resTy, $e['then']); $this->popScope(); $this->term(['goto', $join]); }
+        else array_pop($this->scopes);
         $this->bb = $else;
         $this->dead = false;
         if ($e['else'] !== null) {
@@ -2090,13 +2226,14 @@ final class Lower {
         $head = $this->gotoNew();
         $body = $this->body->newBlock();
         $exit = $this->body->newBlock();
+        $depth = count($this->scopes);
         $this->scopes[] = [];
         $this->boolCond($e['cond'], $body, $exit);
         $this->bb = $body;
-        $this->loops[] = [$e['label'], $exit, $head, null];
+        $this->loops[] = [$e['label'], $exit, $head, null, 'depth' => $depth];
         $this->block($e['body'], Ty::unit());
         array_pop($this->loops);
-        array_pop($this->scopes);
+        $this->popScope();
         if (!$this->dead) $this->term(['goto', $head]);
         $this->bb = $exit;
         $this->dead = false;
@@ -2108,7 +2245,7 @@ final class Lower {
         $exit = $this->body->newBlock();
         $resTy = $expect ?? $this->inf->fresh();
         $res = $this->temp($resTy);
-        $this->loops[] = [$e['label'], $exit, $head, $res, false];
+        $this->loops[] = [$e['label'], $exit, $head, $res, false, 'depth' => count($this->scopes)];
         $this->block($e['body'], Ty::unit());
         $loop = array_pop($this->loops);
         if (!$this->dead) $this->term(['goto', $head]);
@@ -2123,7 +2260,7 @@ final class Lower {
         $exit = $this->body->newBlock();
         $resTy = $expect ?? $this->inf->fresh();
         $res = $this->temp($resTy);
-        $this->loops[] = [$e['label'], $exit, null, $res, false, 'block'];
+        $this->loops[] = [$e['label'], $exit, null, $res, false, 'block', 'depth' => count($this->scopes)];
         $v = $this->block($e['block'], $resTy);
         $loop = array_pop($this->loops);
         if (!$this->dead) { $this->coerceInto($res, $v, $resTy, $e); $this->term(['goto', $exit]); }
@@ -2158,6 +2295,7 @@ final class Lower {
             $this->assign($loop[3], ['use', $this->unit()]);
         }
         $this->loops[$idx][4] = true;
+        if (!$this->dead) $this->dropScopesFrom($loop['depth']);
         $this->diverge(['goto', $loop[1]]);
         return ['const', Ty::never(), null];
     }
@@ -2203,6 +2341,7 @@ final class Lower {
         }
         $this->term(['switch', ['copy', $c], [[0, $exit]], $body]);
         $this->bb = $body;
+        $depth = count($this->scopes);
         $this->scopes[] = [];
         $x = $this->temp($ty);
         $this->assign($x, ['use', ['copy', $cur]]);
@@ -2222,10 +2361,10 @@ final class Lower {
         $this->term(['goto', $next]);
         $this->bb = $next;
         $this->bindIrrefutable($e['pat'], $x, $ty);
-        $this->loops[] = [$e['label'], $exit, $head, null];
+        $this->loops[] = [$e['label'], $exit, $head, null, 'depth' => $depth];
         $this->block($e['body'], Ty::unit());
         array_pop($this->loops);
-        array_pop($this->scopes);
+        $this->popScope();
         if (!$this->dead) $this->term(['goto', $head]);
         $this->bb = $exit;
         $this->dead = false;
@@ -2238,6 +2377,7 @@ final class Lower {
         $itTy = $this->opTy($it);
         $itPlace = new Place($this->body->newLocal($itTy, null, true));
         $this->assign($itPlace, ['use', $it]);
+        $this->scopes[] = ["\0" => [$itPlace->local]]; // the iterator, dropped after the loop
         $head = $this->gotoNew();
         $exit = $this->body->newBlock();
         $r = $this->temp(Ty::ref($itTy, true));
@@ -2254,15 +2394,17 @@ final class Lower {
         $this->bb = $body;
         $itemTy = $this->fieldTy($optTy->def, $some->fields[0], $optTy->args);
         $x = $opt->project('downcast', $some->index, $optTy)->project('field', 0, $itemTy);
+        $depth = count($this->scopes);
         $this->scopes[] = [];
         $this->bindIrrefutable($e['pat'], $x, $itemTy);
-        $this->loops[] = [$e['label'], $exit, $head, null];
+        $this->loops[] = [$e['label'], $exit, $head, null, 'depth' => $depth];
         $this->block($e['body'], Ty::unit());
         array_pop($this->loops);
-        array_pop($this->scopes);
+        $this->popScope();
         if (!$this->dead) $this->term(['goto', $head]);
         $this->bb = $exit;
         $this->dead = false;
+        $this->popScope();
         return $this->unit();
     }
 
@@ -2340,6 +2482,7 @@ final class Lower {
             $this->term(['goto', $tryCtx[0]]);
         } else {
             $this->coerceInto(new Place(0), $r, $retTy, $e);
+            $this->dropScopesFrom(0);
             $this->term(['return']);
         }
         $this->bb = $ok;
@@ -2396,6 +2539,7 @@ final class Lower {
             $err = $this->use($v->project('downcast', $badV->index, $t)->project('field', 0, $errTy));
             $this->assign(new Place(0), ['agg', ['adt', $rt, $badV->index], [$err]]);
         }
+        $this->dropScopesFrom(0);
         $this->term(['return']);
         $this->bb = $ok;
         $valTy = $this->fieldTy($t->def, $good->fields[0], $t->args);
@@ -2423,10 +2567,12 @@ final class Lower {
             $v = $this->expr($arm['body'], $resTy);
             if (!$this->dead) {
                 $this->coerceInto($res, $v, $resTy, $arm['body']);
+                $this->popScope();
                 $this->term(['goto', $join]);
                 $allDead = false;
+            } else {
+                array_pop($this->scopes);
             }
-            array_pop($this->scopes);
             $this->bb = $next;
         }
         // no arm matched: rustc proves this cannot happen (exhaustiveness is
@@ -2557,7 +2703,7 @@ final class Lower {
         $binds = [];
         foreach ($elems as $i => $el) {
             if ($i === $rest) {
-                if ($el['k'] === 'IdentPat') throw $this->err('binding the rest of a slice (`x @ ..`) is not supported yet', $pat);
+                if ($el['k'] === 'IdentPat') $binds[] = $this->restBinding($el, $p, $t, $i, count($elems) - $i - 1, $len, $mode, $pat);
                 continue;
             }
             $idx = $this->temp($usize);
@@ -2569,6 +2715,33 @@ final class Lower {
             array_push($binds, ...$this->matchPattern($el, $p->project('index', $idx->local, $t->elem), $t->elem, $fail, $mode));
         }
         return $binds;
+    }
+
+    // `x @ ..` in a slice pattern, by reference (default binding modes): x
+    // borrows the elements the `..` covers, $before from the start and
+    // $after from the end.
+    private function restBinding(array $el, Place $p, Ty $t, int $before, int $after, Place $len, string $mode, array $pat): array {
+        $mut = $el['ref'] ? $el['mut'] : $mode === 'mut';
+        if (!$el['ref'] && $mode !== 'ref' && $mode !== 'mut') throw $this->err('binding the rest of a slice by value (`x @ ..`) is not supported yet', $pat);
+        $usize = Ty::int('usize');
+        if ($t instanceof TyArray) {
+            $n = $t->n() - $before - $after;
+            $bty = Ty::ref(Ty::array($t->elem, Ty::const($n)), $mut);
+            $idx = $this->temp($usize);
+            $this->assign($idx, ['use', ['const', $usize, $before]]);
+            // the address of the first covered element, as a thin pointer to the sub-array
+            return [$el['name'], $this->body->newLocal($bty, $el['name'], false), ['ref', $mut, $p->project('index', $idx->local, $t->elem)]];
+        }
+        $whole = $this->temp(Ty::ref($t, $mut));
+        $this->assign($whole, ['ref', $mut, $p]);
+        $end = $this->temp($usize);
+        $this->assign($end, ['bin', '-', ['copy', $len], ['const', $usize, $after]]);
+        $bty = Ty::ref($t, $mut);
+        $sub = $this->temp($bty);
+        $next = $this->body->newBlock();
+        $this->term(['call', ['intrinsic', 'subslice'], [['copy', $whole], ['const', $usize, $before], ['copy', $end]], $sub, $next]);
+        $this->bb = $next;
+        return [$el['name'], $this->body->newLocal($bty, $el['name'], false), ['use', ['copy', $sub]]];
     }
 
     private function branchOrFail(array $cond, int $fail): void {
@@ -2819,6 +2992,8 @@ final class Lower {
         $t = $rt;
         $found = null;
         for ($steps = 0; $steps < 16; $steps++) {
+            // a projection known by now (`<RangeFrom<usize> as SliceIndex<[u8]>>::Output`)
+            if ($t instanceof TyProj) $t = $this->inf->shallow($this->normalizeDeep($t, $this->inf));
             // by value
             $found = $this->findMethod($t, $e['name'], ['value']);
             if ($found !== null) { $adj = 'value'; break; }
@@ -2828,10 +3003,15 @@ final class Lower {
                 if ($found !== null) { $adj = 'reborrow'; break; }
             }
             // auto-referenced
+            // (a `&self` method of U, or a `self` method of &U: `impl Pattern for &str`)
             $found = $this->findMethod($t, $e['name'], ['ref']);
             if ($found !== null) { $adj = 'ref'; break; }
+            $found = $this->findMethod(Ty::ref($t, false), $e['name'], ['value']);
+            if ($found !== null) { $adj = 'refval'; break; }
             $found = $this->findMethod($t, $e['name'], ['mut']);
             if ($found !== null) { $adj = 'mut'; break; }
+            $found = $this->findMethod(Ty::ref($t, true), $e['name'], ['value']);
+            if ($found !== null) { $adj = 'mutval'; break; }
             $step = $this->derefStep($p, $t, $e);
             if ($step !== null) {
                 [$p, $t] = $step;
@@ -2875,8 +3055,8 @@ final class Lower {
                 $selfOp = [$mut ? 'move' : 'copy', $r];
                 break;
             default:
-                $this->unifyOrFail($self, $t, $e);
-                $mut = $adj === 'mut';
+                $mut = $adj === 'mut' || $adj === 'mutval';
+                $this->unifyOrFail($self, $adj === 'refval' || $adj === 'mutval' ? Ty::ref($t, $mut) : $t, $e);
                 if ($mut) $this->checkBorrowMut($p, $e);
                 $r = $this->temp(Ty::ref($t, $mut));
                 $this->assign($r, ['ref', $mut, $p]);
@@ -2937,6 +3117,11 @@ final class Lower {
                 if ($exists) return [$tr->assoc[$name], [$t, ...$targs], $t];
                 continue;
             }
+            if ($t instanceof TyInfer && $t->int) {
+                // `{integer}`: the trait's method, the impl picked once the type is known
+                if ($this->implements($t, $tr, $targs, $this->inf)) return [$tr->assoc[$name], [$t, ...$targs], $t];
+                continue;
+            }
             $sel = $this->selectImpl($tr, $t, $targs, $this->inf);
             if ($sel === null) continue;
             [$im, $implArgs] = $sel;
@@ -2985,6 +3170,23 @@ final class Lower {
 
     private function normalizeInner(TyProj $p, Infer $inf): Ty {
         $self = $inf->shallow($p->self);
+        // an integer literal whose trait has exactly one impl for an integer
+        // type (`<{integer} as SliceIndex<[T]>>::Output`: usize) is that type
+        if ($self instanceof TyInfer && $self->int) {
+            $cands = [];
+            foreach ($this->traitImpls[$p->trait->id] ?? [] as $im) {
+                $is = $this->implSelf[$im->id] ?? null;
+                if ($is instanceof TyInt && !in_array($is, $cands, true)) {
+                    $ok = false;
+                    $inf->probe(function () use ($p, $is, $inf, &$ok) {
+                        $ok = $this->selectImpl($p->trait, $is, $p->args, $inf) !== null;
+                        return false;
+                    });
+                    if ($ok) $cands[] = $is;
+                }
+            }
+            if (count($cands) === 1 && $inf->unify($self, $cands[0])) $self = $cands[0];
+        }
         if ($self instanceof TyInfer) return $p;
         $builtin = $this->builtinProjection($p, $self, $inf);
         if ($builtin !== null) return $builtin;
@@ -3137,7 +3339,7 @@ final class Lower {
                 if ($tr !== null) $out[] = $tr;
             }
         }
-        return $this->fnWhereCache[$key] = $out;
+        return $this->fnWhereCache[$key] = $this->withSupertraits($out, $p);
     }
 
     // Is the parameter declared `?Sized` (in its list or a where clause)?
@@ -3156,6 +3358,12 @@ final class Lower {
     private function traitDefOf(array $path, array $env): ?Def {
         if ($path['k'] !== 'Path') return null;
         $res = $this->r->resolvePath(array_map(fn($s) => $s['name'], $path['segs']), 'types', $env['scope'] ?? $this->scopeDef ?? $this->r->root);
+        if ($res !== null && !$res[1] && $res[0]->kind === 'traitalias') {
+            foreach ($res[0]->syn['bounds'] as $b) {
+                if ($b['k'] === 'TraitBound' && !$b['maybe']) return $this->traitDefOf($b['path'], $this->envFor($res[0]));
+            }
+            return null;
+        }
         return $res !== null && !$res[1] && $res[0]->kind === 'trait' ? $res[0] : null;
     }
 
@@ -3163,15 +3371,30 @@ final class Lower {
     // the doubt (checked again once inferred).
     public function implements(Ty $t, Def $trait, array $targs, Infer $inf): bool {
         $t = $inf->shallow($t);
+        // an integer variable: some integer type must implement it
+        // (`impl<F: FnPtr> Ord for F` is not for `{integer}`)
+        if ($t instanceof TyInfer && $t->int) {
+            foreach (['i32', 'usize', 'u8', 'i64', 'u64', 'u32', 'i8', 'i16', 'u16', 'isize', 'i128', 'u128'] as $n) {
+                $ok = false;
+                $inf->probe(function () use ($n, $trait, $targs, $inf, &$ok) {
+                    $ok = $this->implements(Ty::int($n), $trait, $targs, $inf);
+                    return false;
+                });
+                if ($ok) return true;
+            }
+            return false;
+        }
         if ($t instanceof TyInfer) return true;
         $builtin = $this->builtinImpl($t, $trait, $inf);
         if ($builtin !== null) return $builtin;
         if ($t instanceof TyParam) {
             foreach ($this->boundsOf($t) as [$tr]) if ($tr === $trait) return true;
             foreach ($this->fnWhereBounds($t) as [$tr]) if ($tr === $trait) return true;
-            return false;
+            // a blanket impl (`impl<F: FnMut(char) -> bool> MultiCharEq for F`)
+            return $this->selectImpl($trait, $t, $targs, $inf) !== null;
         }
         if ($t instanceof TyOpaque || $t instanceof TyDyn || $t instanceof TyProj) {
+            if ($t instanceof TyProj) $t = $inf->deep($t); // its Self may be a variable bound to a parameter
             foreach ($this->boundsOfAny($t) as [$tr]) if ($tr === $trait) return true;
             return $this->selectImpl($trait, $t, $targs, $inf) !== null; // blanket impls
         }
@@ -3186,8 +3409,9 @@ final class Lower {
         if (in_array('auto', $trait->syn['quals'] ?? [], true)) return true; // Send, Sync, Unpin, Freeze, ...
         switch ($lang) {
             case 'sized':
-                // type parameters are Sized unless declared `?Sized` (Self in a trait is not)
-                if ($t instanceof TyParam) return $t->index === -1 ? null : !$this->maybeUnsized($t);
+                // type parameters are Sized unless declared `?Sized` (Self in a trait is not):
+                // those only by their bounds
+                if ($t instanceof TyParam) return $t->index === -1 || $this->maybeUnsized($t) ? null : true; // `?Sized` with a `where T: Sized`
                 if ($t instanceof TyProj || $t instanceof TyOpaque) return true;
                 return !($t instanceof TyStr || $t instanceof TySlice || $t instanceof TyDyn);
             case 'pointee_sized': case 'meta_sized': case 'destruct': case 'pointee_trait': case 'discriminant_kind':
@@ -3261,6 +3485,25 @@ final class Lower {
         return null;
     }
 
+    public function langItem(string $name): ?Def {
+        return $this->r->langItems[$name] ?? null;
+    }
+
+    // The `Drop::drop` a concrete type's own impl provides, as [fn Def, args], or null.
+    public function dropImpl(Ty $t): ?array {
+        $trait = $this->r->langItems['drop'] ?? null;
+        if ($trait === null || !$t instanceof TyAdt) return null;
+        $fn = $trait->assoc['drop'] ?? null;
+        if ($fn === null) return null;
+        $inf = new Infer();
+        $inf->normalizer = fn(TyProj $p, Infer $i) => $this->normalize($p, $i);
+        $sel = $this->selectImpl($trait, $t, [], $inf);
+        if ($sel === null) return null;
+        [$im, $implArgs] = $sel;
+        $impl = $im->assoc['drop'] ?? null;
+        return $impl === null ? null : [$impl, array_map(fn($a) => $inf->deep($a), $implArgs)];
+    }
+
     // At code generation: the function a trait method call on concrete types
     // runs, [Def, generic args].
     public function resolveTraitCall(Def $fn, array $args): array {
@@ -3311,7 +3554,10 @@ final class Lower {
                 if ($arg instanceof TyInfer) continue;
                 foreach ($eqs as $name => $ty) {
                     $proj = $this->normalize(Ty::proj($tr, $arg, $targs, $name), $inf);
-                    if (!$proj instanceof TyProj) $inf->probe(fn() => $inf->unify(Ty::subst($ty, $map), $proj));
+                    $want = $inf->shallow(Ty::subst($ty, $map));
+                    // a projection that stays one (`<Self as Iterator>::Item` in a
+                    // generic body) still fixes a variable nothing else decides
+                    if (!$proj instanceof TyProj || ($want instanceof TyInfer && !$want->int)) $inf->probe(fn() => $inf->unify($want, $proj));
                 }
             }
         }
@@ -3384,7 +3630,8 @@ final class Lower {
             foreach ($checks as [$t, $tr, $targs]) {
                 $targs = array_map(fn($a) => Ty::subst($a, $map), $targs);
                 if (!$this->implements($t, $tr, $targs, $this->inf)) {
-                    throw $this->err('the trait bound `' . $this->inf->deep($t, true) . ": {$tr->name}` is not satisfied", $node);
+                    $ta = $targs ? '<' . implode(', ', array_map(fn($x) => (string)$this->inf->deep($x, true), $targs)) . '>' : '';
+                    throw $this->err('the trait bound `' . $this->inf->deep($t, true) . ": {$tr->name}$ta` is not satisfied", $node);
                 }
             }
         };
@@ -3397,6 +3644,11 @@ final class Lower {
         $this->r->all[$def->id] = $def;
         $hint = $this->closureHint;
         $this->closureHint = null;
+        // a closure returned as `impl Fn(A) -> R`: its signature comes from that bound
+        if ($hint === null && $expect !== null) {
+            $x = $this->inf->shallow($expect);
+            if ($x instanceof TyInfer && isset($this->opaqueOfVar[$x->id])) $hint = $this->opaqueBounds($this->opaqueOfVar[$x->id])['fn'] ?? null;
+        }
         // captures: the enclosing locals the body names
         $paramNames = [];
         foreach ($e['params'] as $p) $this->patternNames($p['pat'], $paramNames);
@@ -3469,6 +3721,7 @@ final class Lower {
         $v = $this->expr($e['body'], $ret);
         if (!$this->dead) {
             $this->coerceInto(new Place(0), $v, $ret, $e);
+            $this->dropScopesFrom(0);
             $this->term(['return']);
         }
         $this->closureBodies[] = $body;

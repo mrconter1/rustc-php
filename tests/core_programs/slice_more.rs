@@ -1,0 +1,35 @@
+fn main() {
+    let mut a = [9, 4, 7, 1, 8, 2];
+    a.sort_unstable();
+    println!("{} {} {}", a[0], a[3], a[5]);
+    a.sort_unstable_by(|x, y| y.cmp(x));
+    println!("{} {}", a[0], a[5]);
+    a.sort_unstable_by_key(|x| (*x as i32 - 5).abs());
+    println!("{} {}", a[0], a[5]);
+    let (l, r) = a.split_at(2);
+    println!("{} {}", l.len(), r.len());
+    println!("{}", a.contains(&7));
+    println!("{}", a.starts_with(&[4]));
+    a.rotate_left(2);
+    println!("{}", a[0]);
+    let mut b = [0; 6];
+    b.copy_from_slice(&a);
+    println!("{}", b[5]);
+    b.fill(3);
+    println!("{}", b.iter().sum::<i32>());
+    println!("{}", a.iter().position(|x| *x == 9).unwrap_or(99));
+    let mut c = [5, 3, 8, 1];
+    c.sort_unstable_by(|x, y| x.cmp(y));
+    println!("{}", c.binary_search_by(|p| p.cmp(&5)).unwrap_or(99));
+    println!("{}", c.first().copied().unwrap_or(0) + c.last().copied().unwrap_or(0));
+    c.swap(0, 3);
+    println!("{} {}", c[0], c[3]);
+    let big = [7u32, 3, 9, 1, 12, 5, 11, 2, 8, 4, 10, 6, 0, 13, 15, 14, 19, 17, 16, 18, 21, 20, 23, 22];
+    let mut d = big;
+    d.sort_unstable();
+    let ok = d.windows(2).all(|w| w[0] <= w[1]);
+    println!("{} {} {}", ok, d[0], d[23]);
+    let mut e = big;
+    e.sort_unstable_by(|x, y| y.cmp(x));
+    println!("{} {}", e[0], e[23]);
+}

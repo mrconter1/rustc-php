@@ -2,9 +2,16 @@
     "arrays_slices",
     "chars",
     "cmp_mem",
+    "drops",
     "int_methods",
     "iter_adapters",
+    "iter_more",
     "option_map",
     "option_result",
-    "range_loop"
+    "range_loop",
+    "slice_more",
+    "slice_sort",
+    "strs",
+    "try_zip",
+    "user_traits"
 ]

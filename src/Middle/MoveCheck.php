@@ -41,6 +41,7 @@ final class MoveCheck {
             'goto' => [$t[1]],
             'switch' => [...array_map(fn($c) => $c[1], $t[2]), $t[3]],
             'call' => [$t[4]],
+            'drop' => [$t[2]],
             default => [],
         };
     }

@@ -26,12 +26,16 @@ final class Backend {
     private array $queue = [];
     private array $strings = [];    // bytes => label
     private array $rt = [];         // runtime routine name => label
+    private array $glue = [];       // type key => label of its drop glue
+    private array $glueQueue = [];  // [Ty, label]
+    private array $needsDrop = [];  // type key => bool
 
     // per function
     private Body $body;
     private array $map = [];        // generic substitution "owner:index" => Ty
     private array $slots = [];      // local id => rbp offset
     private array $bbLabels = [];
+    private array $flags = [];      // local id => rbp offset of its drop flag (1: holds a value)
 
     public function __construct(private Lower $lower) {
         $this->a = new Asm();
@@ -47,7 +51,12 @@ final class Backend {
         $a->movImm(Asm::RDI, 0);
         $a->movImm(Asm::RAX, 60);
         $a->syscall();
-        while ($this->queue) {
+        while ($this->queue || $this->glueQueue) {
+            if (!$this->queue) {
+                [$t, $label] = array_shift($this->glueQueue);
+                $this->dropGlue($t, $label);
+                continue;
+            }
             [$def, $args, $label] = array_shift($this->queue);
             try {
                 $this->fn($def, $args, $label);
@@ -211,11 +220,19 @@ final class Backend {
             $frame = self::alignUp($frame + $lay->size, max(8, $lay->align));
             $this->slots[$i] = -$frame;
         }
+        // drop flags, for the locals whose type has a destructor to run
+        $this->flags = [];
+        foreach ($body->locals as $i => $l) {
+            if ($i === 0 || !$this->needsDrop($this->ty($l->ty))) continue;
+            $frame += 8;
+            $this->flags[$i] = -$frame;
+        }
         $frame = self::alignUp($frame, 16);
         $a->bind($label);
         $a->push(Asm::RBP);
         $a->movRR(Asm::RBP, Asm::RSP);
         $a->subImm(Asm::RSP, $frame);
+        foreach ($this->flags as $i => $off) $this->setFlag($i, $i <= $body->argCount ? 1 : 0);
         $this->bbLabels = [];
         foreach ($body->blocks as $i => $_) $this->bbLabels[$i] = $a->label();
         foreach ($body->blocks as $i => $bb) {
@@ -320,8 +337,170 @@ final class Backend {
     // ---- statements ------------------------------------------------------------------------------
 
     private function stmt(array $s): void {
-        $a = $this->a;
         if ($s[0] === 'setdiscr') throw $this->ice('setdiscr');
+        $this->beforeWrite($s[1]);
+        $this->assignStmt($s);
+        $this->afterWrite($s[1], $s[2]);
+    }
+
+    // ---- drops ----------------------------------------------------------------------------------------
+
+    // Whether dropping a value of this (concrete) type runs any code: a Drop
+    // impl of its own or of something it contains.
+    public function needsDrop(Ty $t): bool {
+        if (isset($this->needsDrop[$t->key])) return $this->needsDrop[$t->key];
+        $this->needsDrop[$t->key] = false; // a recursive type through itself adds nothing
+        $r = false;
+        if ($t instanceof TyTuple) {
+            foreach ($t->elems as $e) $r = $r || $this->needsDrop($e);
+        } elseif ($t instanceof TyArray) {
+            $r = $t->n() > 0 && $this->needsDrop($t->elem);
+        } elseif ($t instanceof TyClosure) {
+            foreach (array_slice($t->args, $this->lower->closureInfo[$t->def->id]['nparent']) as $c) $r = $r || $this->needsDrop($this->ty($c));
+        } elseif ($t instanceof TyAdt && $t->def->kind !== 'union' && $t->def !== $this->lower->langItem('manually_drop')) {
+            $r = $this->lower->dropImpl($t) !== null;
+            if (!$r) foreach ($this->adtFieldTys($t) as $fields) foreach ($fields as $ft) $r = $r || $this->needsDrop($ft);
+        }
+        return $this->needsDrop[$t->key] = $r;
+    }
+
+    // An ADT's field types per variant (a struct: one variant, index 0).
+    private function adtFieldTys(TyAdt $t): array {
+        $d = $t->def;
+        if ($d->kind !== 'enum') return [0 => array_map(fn($f) => $this->ty($this->lower->fieldTy($d, $f, $t->args)), $d->fields)];
+        $out = [];
+        foreach ($d->variants as $v) $out[$v->index] = array_map(fn($f) => $this->ty($this->lower->fieldTy($d, $f, $t->args)), $v->fields);
+        return $out;
+    }
+
+    private function setFlag(int $local, int $v): void {
+        $this->a->movImm(Asm::RAX, $v);
+        $this->a->store(Asm::RBP, $this->flags[$local], Asm::RAX);
+    }
+
+    // Drops the value of a whole local if its flag says it holds one.
+    private function dropIfFlagged(int $local): void {
+        $a = $this->a;
+        $skip = $a->label();
+        $a->load(Asm::RAX, Asm::RBP, $this->flags[$local]);
+        $a->cmpImm(Asm::RAX, 0);
+        $a->jcc(Asm::E, $skip);
+        $this->setFlag($local, 0);
+        $a->lea(Asm::RDI, Asm::RBP, $this->slots[$local]);
+        $a->call($this->glueFor($this->ty($this->body->locals[$local]->ty)));
+        $a->bind($skip);
+    }
+
+    // Assigning to a whole local that still holds a value drops that value.
+    private function beforeWrite(Place $dest): void {
+        if (!$dest->proj && isset($this->flags[$dest->local])) $this->dropIfFlagged($dest->local);
+    }
+
+    // After a write: the locals moved out of no longer hold their value, the
+    // destination does.
+    private function afterWrite(Place $dest, array $read): void {
+        foreach ($this->movedLocals($read) as $l) $this->setFlag($l, 0);
+        if (!$dest->proj && isset($this->flags[$dest->local])) $this->setFlag($dest->local, 1);
+    }
+
+    // The flagged locals that operands in $x move a value with a destructor out of.
+    private function movedLocals(array $x): array {
+        $out = [];
+        if (count($x) === 2 && $x[0] === 'move' && $x[1] instanceof Place) {
+            if (isset($this->flags[$x[1]->local]) && $this->needsDrop($this->placeTy($x[1]))) $out[] = $x[1]->local;
+            return $out;
+        }
+        foreach ($x as $v) if (is_array($v)) array_push($out, ...$this->movedLocals($v));
+        return $out;
+    }
+
+    private function glueFor(Ty $t): int {
+        if (!isset($this->glue[$t->key])) {
+            $this->glue[$t->key] = $this->a->label();
+            $this->glueQueue[] = [$t, $this->glue[$t->key]];
+        }
+        return $this->glue[$t->key];
+    }
+
+    // Drop glue for type $t: called with the value's address in RDI, runs
+    // its Drop impl, then drops its fields in order.
+    private function dropGlue(Ty $t, int $label): void {
+        $a = $this->a;
+        $a->bind($label);
+        $a->push(Asm::RBP);
+        $a->movRR(Asm::RBP, Asm::RSP);
+        $a->push(Asm::RDI);             // [rbp-8]: the value
+        $a->push(Asm::RDI);             // [rbp-16]: a loop counter; rsp stays 16-aligned
+        $fieldDrops = function (array $tys, array $offsets) use ($a) {
+            foreach ($tys as $i => $ft) {
+                if (!$this->needsDrop($ft)) continue;
+                $a->load(Asm::RDI, Asm::RBP, -8);
+                $a->addImm(Asm::RDI, $offsets[$i]);
+                $a->call($this->glueFor($ft));
+            }
+        };
+        if ($t instanceof TyAdt) {
+            $impl = $this->lower->dropImpl($t);
+            if ($impl !== null) {
+                // Drop::drop(&mut value): the argument, then the (unit) result's address
+                $a->subImm(Asm::RSP, 8);
+                $a->load(Asm::RAX, Asm::RBP, -8);
+                $a->store(Asm::RSP, 0, Asm::RAX);
+                $a->push(Asm::RSP);
+                $a->call($this->instance($impl[0], $impl[1]));
+                $a->addImm(Asm::RSP, 16);
+            }
+            $lay = $this->layout($t);
+            $variants = $this->adtFieldTys($t);
+            if ($t->def->kind !== 'enum') {
+                $fieldDrops($variants[0], $lay->fields);
+            } else {
+                $end = $a->label();
+                foreach ($variants as $vi => $tys) {
+                    if (!array_filter($tys, fn($ft) => $this->needsDrop($ft))) continue;
+                    $next = $a->label();
+                    $a->load(Asm::RAX, Asm::RBP, -8);
+                    $a->load(Asm::RAX, Asm::RAX, 0, 4);
+                    $a->cmpImm(Asm::RAX, $vi);
+                    $a->jcc(Asm::NE, $next);
+                    $fieldDrops($tys, $lay->variants[$vi]);
+                    $a->jmp($end);
+                    $a->bind($next);
+                }
+                $a->bind($end);
+            }
+        } elseif ($t instanceof TyTuple) {
+            $fieldDrops($t->elems, $this->layout($t)->fields);
+        } elseif ($t instanceof TyClosure) {
+            $caps = array_values(array_map(fn($c) => $this->ty($c), array_slice($t->args, $this->lower->closureInfo[$t->def->id]['nparent'])));
+            $fieldDrops($caps, $this->layout($t)->fields);
+        } elseif ($t instanceof TyArray) {
+            $size = $this->layout($t->elem)->size;
+            $head = $a->label();
+            $done = $a->label();
+            $a->movImm(Asm::RAX, 0);
+            $a->store(Asm::RBP, -16, Asm::RAX);
+            $a->bind($head);
+            $a->load(Asm::RAX, Asm::RBP, -16);
+            $a->cmpImm(Asm::RAX, $t->n());
+            $a->jcc(Asm::E, $done);
+            $a->imulImm(Asm::RDI, Asm::RAX, $size);
+            $a->load(Asm::RAX, Asm::RBP, -8);
+            $a->add(Asm::RDI, Asm::RAX);
+            $a->call($this->glueFor($t->elem));
+            $a->load(Asm::RAX, Asm::RBP, -16);
+            $a->addImm(Asm::RAX, 1);
+            $a->store(Asm::RBP, -16, Asm::RAX);
+            $a->jmp($head);
+            $a->bind($done);
+        }
+        $a->movRR(Asm::RSP, Asm::RBP);
+        $a->pop(Asm::RBP);
+        $a->ret();
+    }
+
+    private function assignStmt(array $s): void {
+        $a = $this->a;
         [, $place, $rv] = $s;
         $t = $this->placeTy($place);
         $lay = $this->layout($t);
@@ -428,6 +607,18 @@ final class Backend {
         $a = $this->a;
         $from = $op[0] === 'const' ? $this->ty($op[1]) : $this->placeTy($op[1]);
         // &[T; N] -> &[T]
+        // &T / *const T to &dyn Trait: the data pointer and a vtable (not
+        // generated yet: null, so a call through it would crash; the paths
+        // reached so far only pass it on to panics)
+        if (($to instanceof TyRef || $to instanceof TyPtr) && $to->inner instanceof TyDyn
+            && ($from instanceof TyRef || $from instanceof TyPtr) && !$this->isUnsized($from->inner)) {
+            $this->load($op);
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX);
+            $a->movImm(Asm::RAX, 0);
+            $a->store(Asm::RDI, 8, Asm::RAX);
+            return;
+        }
         if ($to instanceof TyRef && $to->inner instanceof TySlice && $from instanceof TyRef && $from->inner instanceof TyArray) {
             $this->load($op);
             $a->load(Asm::RDI, Asm::RSP, 0);
@@ -667,8 +858,15 @@ final class Backend {
                 });
                 return;
             case 'call':
+                $this->beforeWrite($t[3]);
                 $this->call($t[1], $t[2], $t[3]);
+                $this->afterWrite($t[3], $t[2]);
                 $a->jmp($this->bbLabels[$t[4]]);
+                return;
+            case 'drop':
+                if ($t[1]->proj) throw $this->ice('drop of a projection');
+                if (isset($this->flags[$t[1]->local])) $this->dropIfFlagged($t[1]->local);
+                $a->jmp($this->bbLabels[$t[2]]);
                 return;
         }
         throw $this->ice("terminator {$t[0]}");
@@ -712,6 +910,16 @@ final class Backend {
             $this->panic('panicked in ' . $callee[1]->name);
             return;
         }
+        // ptr::drop_in_place::<T>(p): the compiler's drop glue for T (its body calls itself)
+        if ($callee[0] === 'fn' && $callee[1] === $this->lower->langItem('drop_in_place')) {
+            $t = $this->ty($callee[2][0]);
+            if ($t instanceof TySlice) throw new RustError('drop_in_place of a slice is not supported by the new pipeline yet');
+            if ($this->needsDrop($t)) {
+                $this->load($ops[0], Asm::RDI);
+                $a->call($this->glueFor($t));
+            }
+            return;
+        }
         $sizes = [];
         $total = 0;
         foreach ($ops as $op) {
@@ -741,6 +949,8 @@ final class Backend {
             $a->push(Asm::RAX);
             $def = $callee[1];
             $args = array_map(fn($t) => $this->ty($t), $callee[2]);
+            // an argument inference left open would pick an impl at random
+            foreach ($args as $t) if ($t->hasInfer()) throw new RustError("type annotations needed for a generic argument of `{$def->path()}` (`$t`)");
             // a trait method: the impl for these concrete types (or the default)
             if ($callee[0] === 'method') [$def, $args] = $this->lower->resolveTraitCall($def, $args);
             $a->call($this->instance($def, $args));
@@ -846,7 +1056,7 @@ final class Backend {
                 $this->storeResult($dest);
                 return;
             case 'needs_drop':
-                $a->movImm(Asm::RAX, 0);
+                $a->movImm(Asm::RAX, $this->needsDrop($targs[0]) ? 1 : 0);
                 $this->storeResult($dest);
                 return;
             case 'abort':
@@ -947,6 +1157,23 @@ final class Backend {
                 $a->pop(Asm::RCX);
                 $a->add(Asm::RAX, Asm::RCX);
                 $this->storeResult($dest);
+                return;
+            case 'subslice':
+                // (&[T], start, end): the fat pointer to elements start..end
+                $size = $this->layout($this->placeTy($dest)->inner->elem)->size;
+                $this->load($ops[2]);
+                $a->push(Asm::RAX);
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->addr($ops[0][1]);
+                $a->load(Asm::RSI, Asm::RAX, 0);
+                $a->pop(Asm::RCX);              // start
+                $a->pop(Asm::RDX);              // end
+                $a->sub(Asm::RDX, Asm::RCX);
+                $a->imulImm(Asm::RCX, Asm::RCX, $size);
+                $a->movRR(Asm::RAX, Asm::RSI);
+                $a->add(Asm::RAX, Asm::RCX);
+                $this->storeResult($dest, true);
                 return;
             case 'str_from_raw_parts':
                 $this->load($ops[1]);

@@ -184,6 +184,10 @@ final class Resolver {
             case 'TypeAlias':
                 $module->types[$item['name']] = $this->newDef('type', $item['name'], $module, $item);
                 return;
+            case 'TraitAlias':
+                // `trait Thin = Pointee<Metadata = ()>;`
+                $module->types[$item['name']] = $this->newDef('traitalias', $item['name'], $module, $item);
+                return;
             case 'ExternBlock':
                 foreach ($item['items'] as $ei) {
                     // functions of `extern "rust-intrinsic"` blocks are compiler intrinsics
