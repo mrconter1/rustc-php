@@ -2,6 +2,7 @@
     "arrays_slices",
     "chars",
     "cmp_mem",
+    "derives",
     "drops",
     "int_methods",
     "iter_adapters",

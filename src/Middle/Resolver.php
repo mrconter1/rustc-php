@@ -105,6 +105,8 @@ final class Resolver {
 
     // ---- collecting --------------------------------------------------------------
 
+    private array $macroNames = [];   // every macro the crate defines
+
     private function collectItems(Def $module, array $items): void {
         foreach ($items as $item) $this->collectItem($module, $item);
     }
@@ -120,6 +122,11 @@ final class Resolver {
                 // #[prelude_import] use prelude::rust_2021::*; : visible in every module
                 $prelude = in_array('prelude_import', $item['attr_names'] ?? [], true);
                 $this->collectUse($module, $item['tree'], [], $prelude);
+                return;
+            case 'Macro2':
+            case 'MacroRules':
+                // expanded already; a `use` of one is inert
+                $this->macroNames[$item['name']] = true;
                 return;
             case 'ExternCrate':
                 // `extern crate self as core;` names this crate
@@ -194,6 +201,13 @@ final class Resolver {
                     if ($ei['k'] === 'Fn' && $item['abi'] === 'rust-intrinsic') $ei['attr_names'][] = 'rustc_intrinsic';
                     if ($ei['k'] === 'Fn') $module->values[$ei['name']] = $this->newDef('fn', $ei['name'], $module, $ei);
                     if ($ei['k'] === 'Static') $module->values[$ei['name']] = $this->newDef('static', $ei['name'], $module, $ei);
+                    // `extern { type Opaque; }`: a type of unknown contents, only used behind pointers
+                    if ($ei['k'] === 'TypeAlias') {
+                        $syn = ['k' => 'Struct', 'name' => $ei['name'], 'generics' => [], 'where' => [], 'fields' => [], 'attrs' => $ei['attrs'] ?? [], 'l' => $ei['l'] ?? 0, 'span' => $ei['span'] ?? [0, 0]];
+                        $s = $this->newDef('struct', $ei['name'], $module, $syn);
+                        $this->setShape($s, $syn);
+                        $module->types[$ei['name']] = $s;
+                    }
                 }
                 return;
             // Macros are expanded already; extern crates, trait aliases and
@@ -299,6 +313,7 @@ final class Resolver {
         }
         foreach ($pending as $k => [$m, $imp]) {
             if (isset($done[$k])) continue;
+            if (isset($this->macroNames[end($imp['path'])]) || isset($this->macroNames[$imp['alias'] ?? ''])) continue;
             $this->errors['use in ' . ($m->path() ?: 'crate')][] = "unresolved import `" . implode('::', $imp['path']) . "`";
         }
         if ($this->errors && !$this->collect) {

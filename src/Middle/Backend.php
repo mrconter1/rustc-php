@@ -28,6 +28,8 @@ final class Backend {
     private array $rt = [];         // runtime routine name => label
     private array $glue = [];       // type key => label of its drop glue
     private array $glueQueue = [];  // [Ty, label]
+    private array $ctors = [];      // constructor + type key => label of its shim
+    private array $ctorQueue = [];  // [Def, TyFnPtr, label]
     private array $needsDrop = [];  // type key => bool
 
     // per function
@@ -51,7 +53,12 @@ final class Backend {
         $a->movImm(Asm::RDI, 0);
         $a->movImm(Asm::RAX, 60);
         $a->syscall();
-        while ($this->queue || $this->glueQueue) {
+        while ($this->queue || $this->glueQueue || $this->ctorQueue) {
+            if ($this->ctorQueue) {
+                [$d, $ft, $label] = array_shift($this->ctorQueue);
+                $this->ctorShim($d, $ft, $label);
+                continue;
+            }
             if (!$this->queue) {
                 [$t, $label] = array_shift($this->glueQueue);
                 $this->dropGlue($t, $label);
@@ -291,6 +298,7 @@ final class Backend {
             $v = $op[2];
             if ($t instanceof TyRef && $t->inner instanceof TyStr) throw $this->ice('a &str constant loaded as a scalar');
             if ($v instanceof Ty) $v = $this->ty($v)->value; // a const generic parameter
+            if (is_array($v) && $v[0] === 'ctor') { $a->movLabel($reg, $this->ctorFor($v[1], $t)); return; }
             $a->movImm($reg, is_bool($v) ? (int)$v : (int)$v);
             return;
         }
@@ -315,7 +323,6 @@ final class Backend {
                 $a->store(Asm::RDI, 8, Asm::RAX);
                 return;
             }
-            if (is_array($op[2])) throw new RustError('A constructor used as a function value is not supported yet');
             $this->load($op);
             $a->load(Asm::RDI, Asm::RSP, 0);
             $a->store(Asm::RDI, 0, Asm::RAX, $lay->size);
@@ -341,6 +348,49 @@ final class Backend {
         $this->beforeWrite($s[1]);
         $this->assignStmt($s);
         $this->afterWrite($s[1], $s[2]);
+    }
+
+    // ---- constructors as functions ---------------------------------------------------------------
+
+    // The function a tuple struct or tuple variant constructor is when used as
+    // a value (`iter.map(Some)`), for its concrete fn pointer type.
+    private function ctorFor(Def $d, Ty $ft): int {
+        $key = $d->id . '|' . $ft->key;
+        if (!isset($this->ctors[$key])) {
+            $this->ctors[$key] = $this->a->label();
+            $this->ctorQueue[] = [$d, $ft, $this->ctors[$key]];
+        }
+        return $this->ctors[$key];
+    }
+
+    // Arguments above the frame from [rbp+24], the result's address at
+    // [rbp+16]: copies each argument into its field, and sets the tag.
+    private function ctorShim(Def $d, TyFnPtr $ft, int $label): void {
+        $a = $this->a;
+        $a->bind($label);
+        $a->push(Asm::RBP);
+        $a->movRR(Asm::RBP, Asm::RSP);
+        $lay = $this->layout($ft->ret);
+        $offsets = $d->kind === 'variant' ? $lay->variants[$d->index] : $lay->fields;
+        if ($d->kind === 'variant') {
+            $a->load(Asm::RDI, Asm::RBP, 16);
+            $a->movImm(Asm::RAX, $d->index);
+            $a->store(Asm::RDI, 0, Asm::RAX, 4);
+        }
+        $argOff = 24;
+        foreach ($ft->params as $i => $pt) {
+            $size = $this->layout($pt)->size;
+            if ($size > 0) {
+                $a->lea(Asm::RSI, Asm::RBP, $argOff);
+                $a->load(Asm::RDI, Asm::RBP, 16);
+                $a->addImm(Asm::RDI, $offsets[$i]);
+                $a->movImm(Asm::RCX, $size);
+                $a->repMovsb();
+            }
+            $argOff += self::alignUp($size, 8);
+        }
+        $a->pop(Asm::RBP);
+        $a->ret();
     }
 
     // ---- drops ----------------------------------------------------------------------------------------
@@ -913,7 +963,33 @@ final class Backend {
         // ptr::drop_in_place::<T>(p): the compiler's drop glue for T (its body calls itself)
         if ($callee[0] === 'fn' && $callee[1] === $this->lower->langItem('drop_in_place')) {
             $t = $this->ty($callee[2][0]);
-            if ($t instanceof TySlice) throw new RustError('drop_in_place of a slice is not supported by the new pipeline yet');
+            if ($t instanceof TySlice) {
+                // each element, through the fat pointer (data, length)
+                $elem = $this->ty($t->elem);
+                if (!$this->needsDrop($elem)) return;
+                $size = $this->layout($elem)->size;
+                $this->addr($ops[0][1]);
+                $a->load(Asm::RDX, Asm::RAX, 0);
+                $a->load(Asm::RCX, Asm::RAX, 8);
+                $a->push(Asm::RDX);             // [rsp+8]: the next element
+                $a->push(Asm::RCX);             // [rsp]: how many are left
+                $head = $a->label();
+                $done = $a->label();
+                $a->bind($head);
+                $a->load(Asm::RAX, Asm::RSP, 0);
+                $a->cmpImm(Asm::RAX, 0);
+                $a->jcc(Asm::E, $done);
+                $a->subImm(Asm::RAX, 1);
+                $a->store(Asm::RSP, 0, Asm::RAX);
+                $a->load(Asm::RDI, Asm::RSP, 8);
+                $a->lea(Asm::RAX, Asm::RDI, $size);
+                $a->store(Asm::RSP, 8, Asm::RAX);
+                $a->call($this->glueFor($elem));
+                $a->jmp($head);
+                $a->bind($done);
+                $a->addImm(Asm::RSP, 16);
+                return;
+            }
             if ($this->needsDrop($t)) {
                 $this->load($ops[0], Asm::RDI);
                 $a->call($this->glueFor($t));
@@ -1036,6 +1112,10 @@ final class Backend {
         switch ($name) {
             case 'assume':
             case 'forget':
+            // checks that only fail for uninhabited or invalid-when-zeroed types
+            case 'assert_inhabited':
+            case 'assert_zero_valid':
+            case 'assert_mem_uninitialized_valid':
                 return;
             case 'likely':
             case 'unlikely':

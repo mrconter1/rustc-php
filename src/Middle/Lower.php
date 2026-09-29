@@ -72,11 +72,19 @@ final class Lower {
         }
         foreach ($this->implTrait as $implId => [$trait]) {
             $im = $r->all[$implId];
-            foreach ($trait->assoc as $name => $item) {
-                if ($item->kind === 'type' && $item->syn['type'] === null && !isset($im->assoc[$name])) {
-                    $this->itemErrors["impl {$trait->name} for {$this->implSelf[$implId]}"] = "not all trait items implemented, missing: `$name`";
+            // specialization: an impl inherits what another impl of the trait
+            // for the same type provides (`impl<I: FusedIterator> FuseImpl<I> for Fuse<I>`)
+            $inherits = function (string $name) use ($trait, $im, $implId): bool {
+                foreach ($this->traitImpls[$trait->id] ?? [] as $o) {
+                    if ($o !== $im && isset($o->assoc[$name])
+                        && $this->headKey($this->implSelf[$o->id]) === $this->headKey($this->implSelf[$implId])) return true;
                 }
-                if ($item->kind === 'fn' && $item->syn['body'] === null && !isset($im->assoc[$name])) {
+                return false;
+            };
+            foreach ($trait->assoc as $name => $item) {
+                if (isset($im->assoc[$name])) continue;
+                $required = ($item->kind === 'type' && $item->syn['type'] === null) || ($item->kind === 'fn' && $item->syn['body'] === null);
+                if ($required && !$inherits($name)) {
                     $this->itemErrors["impl {$trait->name} for {$this->implSelf[$implId]}"] = "not all trait items implemented, missing: `$name`";
                 }
             }
@@ -286,7 +294,7 @@ final class Lower {
             }
         }
         // names in a signature resolve where the item is declared
-        $env = ['params' => $params, 'consts' => $consts ?? [], 'self' => null, 'infer' => null, 'scope' => $d->scope()];
+        $env = ['params' => $params, 'consts' => $consts ?? [], 'self' => null, 'infer' => null, 'scope' => $d->scope(), 'def' => $d];
         foreach ($chain as $x) {
             if ($x->kind === 'impl') {
                 // the self type may name the impl's parameters' associated types
@@ -305,6 +313,8 @@ final class Lower {
                 $env['impl'] = $x;
             }
             if ($x->kind === 'trait') $env['self'] = $this->selfParam($x);
+            // in a struct / enum definition, Self is the type itself (`[u8; Self::MAX]`)
+            if ($x === $d && in_array($x->kind, ['struct', 'enum', 'union'], true)) $env['self'] = Ty::adt($x, $this->ownParams($x));
         }
         return $env;
     }
@@ -837,8 +847,10 @@ final class Lower {
                 if ($sup === null || in_array($sup[0], array_column($out, 0), true)) continue;
                 $sargs = array_map(fn($a) => Ty::subst($a, $map), $sup[1]);
                 $seqs = array_map(fn($a) => Ty::subst($a, $map), $sup[2] ?? []);
+                // a binding goes down to the supertrait declaring it, through
+                // ones that do not (`UncheckedIterator<Item = T>`: TrustedLen, Iterator)
                 foreach ($eqs as $name => $ty) {
-                    if (($sup[0]->assoc[$name] ?? null)?->kind === 'type') $seqs[$name] ??= $ty;
+                    if (($sup[0]->assoc[$name] ?? null)?->kind === 'type' || ($tr->assoc[$name] ?? null)?->kind !== 'type') $seqs[$name] ??= $ty;
                 }
                 $out[] = [$sup[0], $sargs, $seqs];
             }
@@ -1422,6 +1434,7 @@ final class Lower {
 
     private function isPathPattern(array $pat): bool {
         if ($pat['k'] !== 'IdentPat' || $pat['sub'] !== null || $pat['mut'] || $pat['ref']) return false;
+        if ($pat['name'] === 'Self') return true; // a unit struct's `Self` (derived impls)
         $d = $this->r->lookupScoped($pat['name'], 'values', $this->scopeDef);
         return $d !== null && (($d->kind === 'variant' || $d->kind === 'struct') && $d->shape === 'unit' || $d->kind === 'const');
     }
@@ -1491,6 +1504,10 @@ final class Lower {
         $segs = $path['segs'];
         $names = array_map(fn($s) => $s['name'], $segs);
         // `Self::x` and `T::x` start at a type
+        // `Self` as a value: the unit (or tuple) struct being implemented
+        if ($names === ['Self'] && $this->env['self'] instanceof TyAdt && $this->env['self']->def->kind === 'struct') {
+            return [$this->env['self']->def, $this->env['self']->args, null];
+        }
         if ($names[0] === 'Self' && $this->env['self'] !== null && count($names) > 1) {
             if (count($names) === 2) return $this->assocValue($this->env['self'], $segs[1], $node);
         }
@@ -3144,6 +3161,19 @@ final class Lower {
                     return $this->normalize(Ty::proj($bound[0], $b, $bound[1], $name), $inf);
                 }
             }
+            // a where clause of the item being declared on its impl's parameter
+            // (`fn as_deref(&self) -> Option<&T::Target> where T: Deref`)
+            foreach (($env['def'] ?? null)?->syn['where'] ?? [] as $w) {
+                if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) !== 1
+                    || $w['type']['path']['segs'][0]['name'] !== $b->name) continue;
+                foreach ($w['bounds'] as $wb) {
+                    if ($wb['k'] !== 'TraitBound' || ($wb['maybe'] ?? false)) continue;
+                    $tr = $this->traitRef($wb['path'], $env, $node, $b);
+                    if ($tr === null) continue;
+                    $decl = $this->traitDeclaring($tr[0], $name);
+                    if ($decl !== null) return $this->normalize(Ty::proj($decl, $b, $decl === $tr[0] ? $tr[1] : [], $name), $inf);
+                }
+            }
             throw $this->err("associated type `$name` not found for `$b`", $node);
         }
         foreach ($this->traitsByAssocType[$name] ?? [] as $tr) {
@@ -3153,6 +3183,20 @@ final class Lower {
             }
         }
         throw $this->err("ambiguous associated type `$name` for `$b`", $node);
+    }
+
+    // The trait among $tr and its supertraits that declares associated type $name.
+    private function traitDeclaring(Def $tr, string $name, array $seen = []): ?Def {
+        if (($tr->assoc[$name] ?? null)?->kind === 'type') return $tr;
+        $seen[$tr->id] = true;
+        foreach ($tr->syn['bounds'] ?? [] as $b) {
+            if ($b['k'] !== 'TraitBound' || ($b['maybe'] ?? false)) continue;
+            $sup = $this->traitDefOf($b['path'], $this->envFor($tr));
+            if ($sup === null || isset($seen[$sup->id])) continue;
+            $d = $this->traitDeclaring($sup, $name, $seen);
+            if ($d !== null) return $d;
+        }
+        return null;
     }
 
     // The type a projection stands for: the impl's `type Name = ..` once the
@@ -3169,6 +3213,11 @@ final class Lower {
     }
 
     private function normalizeInner(TyProj $p, Infer $inf): Ty {
+        // `UncheckedIterator<Item = R>`: Item is its supertrait Iterator's
+        if (($p->trait->assoc[$p->name] ?? null)?->kind !== 'type') {
+            $decl = $this->traitDeclaring($p->trait, $p->name);
+            if ($decl !== null && $decl !== $p->trait) return $this->normalize(Ty::proj($decl, $p->self, [], $p->name), $inf);
+        }
         $self = $inf->shallow($p->self);
         // an integer literal whose trait has exactly one impl for an integer
         // type (`<{integer} as SliceIndex<[T]>>::Output`: usize) is that type
@@ -3527,12 +3576,38 @@ final class Lower {
     // bound on a fn item / closure / fn pointer unifies its signature with the
     // bound's argument tuple.
     private function inferFromBounds(Def $d, array $args): void {
-        $this->inferFromParamBounds($this->allParams($d), $args, $this->argMap($d, $args), $this->inf);
+        $map = $this->argMap($d, $args);
+        $this->inferFromParamBounds($this->allParams($d), $args, $map, $this->inf);
+        // a trait method's `where Self: Iterator<Item = &'a T>` fixes T
+        $self = null;
+        foreach ($this->allParams($d) as $i => $prm) if ($prm->index === -1) $self = $this->inf->shallow($args[$i]);
+        if ($self === null || $self instanceof TyInfer) return;
+        foreach ($d->syn['where'] ?? [] as $w) {
+            if ($w['k'] !== 'TypePred' || $w['type']['k'] !== 'PathType' || count($w['type']['path']['segs'] ?? []) !== 1
+                || $w['type']['path']['segs'][0]['name'] !== 'Self') continue;
+            foreach ($w['bounds'] as $b) {
+                if ($b['k'] !== 'TraitBound' || ($b['maybe'] ?? false)) continue;
+                $tr = $this->traitRef($b['path'], $this->envFor($d), null);
+                if ($tr === null || !$tr[2]) continue;
+                $targs = array_map(fn($a) => Ty::subst($a, $map), $tr[1]);
+                foreach ($tr[2] as $name => $ty) {
+                    $proj = $this->normalize(Ty::proj($tr[0], $self, $targs, $name), $this->inf);
+                    $want = Ty::subst($ty, $map);
+                    $this->inf->probe(fn() => $this->inf->unify($want, $proj));
+                }
+            }
+        }
     }
 
     // For parameters $params with arguments $args (substitution $map):
     // unify what their bounds determine (Fn signatures, `Name = T`).
     private function inferFromParamBounds(array $params, array $args, array $map, Infer $inf): void {
+        // twice: a later parameter's bound can fix what an earlier one's needs
+        // (`R: Try<Output = T>` with R fixed by `F: FnMut(usize) -> R`)
+        for ($pass = 0; $pass < 2; $pass++) $this->inferFromParamBoundsOnce($params, $args, $map, $inf);
+    }
+
+    private function inferFromParamBoundsOnce(array $params, array $args, array $map, Infer $inf): void {
         foreach ($params as $i => $prm) {
             if ($prm->index === -1) continue;
             $bounds = $this->boundsOf($prm);

@@ -101,6 +101,9 @@ final class MoveCheck {
     // A value behind a reference cannot be moved out of (E0507).
     private function checkMoveOut(Place $p, bool $report): void {
         if (!$report) return;
+        // a closure's captures, reached through its environment pointer: an
+        // FnOnce closure owns them (whether it is only FnOnce is not checked)
+        if ($this->body->def->kind === 'closure' && $p->local === 1) return;
         $ty = $this->body->locals[$p->local]->ty;
         $prev = null;
         foreach ($p->proj as [$kind, , $rty]) {
