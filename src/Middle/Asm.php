@@ -9,7 +9,7 @@ final class Asm {
 
     // condition codes (the low nibble of Jcc / SETcc)
     public const O = 0x0, NO = 0x1, B = 0x2, AE = 0x3, E = 0x4, NE = 0x5, BE = 0x6, A = 0x7;
-    public const S = 0x8, NS = 0x9, L = 0xC, GE = 0xD, LE = 0xE, G = 0xF;
+    public const S = 0x8, NS = 0x9, P = 0xA, NP = 0xB, L = 0xC, GE = 0xD, LE = 0xE, G = 0xF;
 
     public string $code = '';
     private array $labels = [];   // label id => position (null until bound)
@@ -219,6 +219,70 @@ final class Asm {
         $this->i32($v);
     }
 
+    // ---- SSE2 floating point (xmm0..xmm7; f64 = "sd", f32 = "ss") ------------------------
+
+    // movq xmm, r64 (the bits of a float)
+    public function movqToX(int $x, int $gpr): void {
+        $this->b(0x66);
+        $this->rex(true, $x, $gpr);
+        $this->b(0x0F, 0x6E);
+        $this->modrmReg($x, $gpr);
+    }
+
+    // movq r64, xmm
+    public function movqFromX(int $gpr, int $x): void {
+        $this->b(0x66);
+        $this->rex(true, $x, $gpr);
+        $this->b(0x0F, 0x7E);
+        $this->modrmReg($x, $gpr);
+    }
+
+    // add 0x58, mul 0x59, sub 0x5C, div 0x5E, sqrt 0x51, min 0x5D, max 0x5F,
+    // convert to the other width 0x5A: xmm $d = $d op xmm $s
+    public function sse(bool $double, int $op, int $d, int $s): void {
+        $this->b($double ? 0xF2 : 0xF3, 0x0F, $op);
+        $this->modrmReg($d, $s);
+    }
+
+    // ucomisd / ucomiss xmm $a, xmm $b: flags as for unsigned $a - $b; unordered sets ZF PF CF
+    public function ucomis(bool $double, int $a, int $b): void {
+        if ($double) $this->b(0x66);
+        $this->b(0x0F, 0x2E);
+        $this->modrmReg($a, $b);
+    }
+
+    // cvtsi2sd / cvtsi2ss xmm, r64 (signed)
+    public function cvtIntToFloat(bool $double, int $x, int $gpr): void {
+        $this->b($double ? 0xF2 : 0xF3);
+        $this->rex(true, $x, $gpr);
+        $this->b(0x0F, 0x2A);
+        $this->modrmReg($x, $gpr);
+    }
+
+    // cvttsd2si / cvttss2si r64, xmm (truncating; out of range: 1 << 63)
+    public function cvtFloatToInt(bool $double, int $gpr, int $x): void {
+        $this->b($double ? 0xF2 : 0xF3);
+        $this->rex(true, $gpr, $x);
+        $this->b(0x0F, 0x2C);
+        $this->modrmReg($gpr, $x);
+    }
+
+    // x87, for what SSE2 lacks (fmod): fld / fstp [base + disp], fprem, ...
+    public function x87Load(bool $double, int $base, int $disp): void {
+        $this->b($double ? 0xDD : 0xD9);
+        $this->mem(0, $base, $disp);
+    }
+
+    public function x87StorePop(bool $double, int $base, int $disp): void {
+        $this->b($double ? 0xDD : 0xD9);
+        $this->mem(3, $base, $disp);
+    }
+
+    public function fprem(): void { $this->b(0xD9, 0xF8); }
+    public function fnstswAx(): void { $this->b(0xDF, 0xE0); }
+    public function testAhImm(int $v): void { $this->b(0xF6, 0xC4, $v); }
+    public function fstpSt0(): void { $this->b(0xDD, 0xD8); }
+
     // F7 /digit on a register: not 2, neg 3, mul 4, imul 5, div 6, idiv 7
     private function f7(int $digit, int $reg): void {
         $this->rex(true, 0, $reg);
@@ -278,6 +342,7 @@ final class Asm {
     public function ud2(): void { $this->b(0x0F, 0x0B); }
     public function syscall(): void { $this->b(0x0F, 0x05); }
     public function repMovsb(): void { $this->b(0xF3, 0xA4); }
+    public function repStosb(): void { $this->b(0xF3, 0xAA); }
 
     public function push(int $r): void {
         if ($r & 8) $this->b(0x41);

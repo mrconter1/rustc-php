@@ -51,6 +51,17 @@ final class Pipeline {
         return ['errors' => $errors, 'bodies' => $lower->checked, 'items' => $lower->itemsChecked, 'defs' => count($r->all), 'lower' => $lower];
     }
 
+    private const STDIO_WRITERS = <<<'RUST'
+        #[doc(hidden)] pub struct __RustcPhpStdout;
+        impl ::core::fmt::Write for __RustcPhpStdout {
+            fn write_str(&mut self, s: &str) -> ::core::fmt::Result { __rustc_php_write!(1, s); ::core::result::Result::Ok(()) }
+        }
+        #[doc(hidden)] pub struct __RustcPhpStderr;
+        impl ::core::fmt::Write for __RustcPhpStderr {
+            fn write_str(&mut self, s: &str) -> ::core::fmt::Result { __rustc_php_write!(2, s); ::core::result::Result::Ok(()) }
+        }
+        RUST;
+
     // Everything up to lowering: [Resolver, Lower].
     private static function front(string $input, bool $collect = false): array {
         $x = new CrateExpander();
@@ -70,7 +81,14 @@ final class Pipeline {
             $reason = array_key_first($x->failures);
             throw new RustError("Macro expansion failed for " . array_key_first($x->failures[$reason]) . "!: $reason");
         }
-        $tokens = [...$x->expandedTokens(realpath($input)), new Token('EOF', null, 0, 0)];
+        $tokens = $x->expandedTokens(realpath($input));
+        // against the real core, print! and friends format with core's fmt
+        // into these writers (Lower::printMacro); std would provide them
+        if ($core && !str_contains(file_get_contents($input), '#![no_core]')) {
+            array_push($tokens, ...(new Lexer(self::STDIO_WRITERS))->tokenize());
+            array_pop($tokens); // its EOF
+        }
+        $tokens[] = new Token('EOF', null, 0, 0);
         $crate = (new SynParser($tokens))->parseFile();
         self::annotate($crate, $tokens);
 

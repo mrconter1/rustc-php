@@ -18,11 +18,12 @@ $start = hrtime(true);
 $r = Pipeline::check($file);
 $lower = $r['lower'];
 $roots = array_values(array_filter(array_map(fn($b) => $b->def, $lower->bodies), fn($d) => $lower->isMonomorphic($d)));
-[$ok, $failed] = (new Backend($lower))->survey($roots);
+[$okList, $failed] = (new Backend($lower))->survey($roots);
+$ok = count($okList);
 printf("core codegen: %d non-generic functions as roots, %d instances generated, %d failed (%.1fs)\n",
     count($roots), $ok, count($failed), (hrtime(true) - $start) / 1e9);
 $groups = [];
-foreach ($failed as $inst => $msg) {
+foreach ($failed as [$inst, $msg]) {
     $k = preg_replace(['/ at line \d+.*/', '/`[^`]*`/', '/ \(generating .*/'], ['', '`_`', ''], $msg);
     $groups[$k][] = $inst;
 }

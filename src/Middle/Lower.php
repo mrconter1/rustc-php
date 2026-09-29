@@ -2193,6 +2193,13 @@ final class Lower {
     private function cast(array $e): array {
         $to = $this->lowerTy($e['type'], $this->env);
         $a = $this->expr($e['expr'], $to instanceof TyInt ? null : null);
+        // `r as *mut _` with r: &mut T reborrows r, it does not move it
+        $rt = $this->inf->shallow($this->opTy($a));
+        if ($a[0] !== 'const' && $rt instanceof TyRef && $rt->mut) {
+            $re = $this->temp($rt);
+            $this->assign($re, ['ref', true, $a[1]->project('deref', null, $rt->inner)]);
+            $a = ['move', $re];
+        }
         $from = $this->inf->shallow($this->opTy($a));
         $toS = $this->inf->shallow($to);
         if ($from instanceof TyInfer && $from->int && $toS instanceof TyInt) {
@@ -4048,7 +4055,27 @@ final class Lower {
             case 'print':
             case 'eprintln':
             case 'eprint':
+                $writer = str_starts_with($name, 'e') ? '__RustcPhpStderr' : '__RustcPhpStdout';
+                if (isset($this->r->root->types[$writer])) {
+                    // against the real core: `Write::write_fmt(&mut Stdout, format_args!(..))`
+                    $fa = str_ends_with($name, 'ln') ? 'format_args_nl' : 'format_args';
+                    $tpl = (new Lexer("::core::fmt::Write::write_fmt(&mut crate::$writer, $fa!(__RUSTC_PHP_ARGS__))"))->tokenize();
+                    array_pop($tpl);
+                    $toks = [];
+                    foreach ($tpl as $t) {
+                        if ($t->type === 'IDENT' && $t->value === '__RUSTC_PHP_ARGS__') array_push($toks, ...$inner);
+                        else $toks[] = $t;
+                    }
+                    $this->expr($this->parseExpr($toks, $node));
+                    return $this->unit();
+                }
                 $this->printMacro($inner, str_ends_with($name, 'ln'), str_starts_with($name, 'e'), $node);
+                return $this->unit();
+            case '__rustc_php_write':
+                // the writers above: (fd, &str) to the file descriptor
+                $args = $this->splitArgs($inner);
+                $s = $this->expr($this->parseExpr($args[1], $node), Ty::ref(Ty::str()));
+                $this->intrinsic('print_str', [['const', Ty::int('i32'), (int)$args[0][0]->value], $s]);
                 return $this->unit();
             case 'panic':
             case 'unreachable':

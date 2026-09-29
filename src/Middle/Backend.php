@@ -95,19 +95,20 @@ final class Backend {
     // [instance => error]]. The code is not meant to run.
     public function survey(array $roots): array {
         foreach ($roots as $d) $this->instance($d, []);
-        $ok = 0;
+        $ok = [];
         $failed = [];
         while ($this->queue || $this->glueQueue || $this->ctorQueue || $this->vtableQueue) {
+            $what = '?';
             try {
-                if ($this->vtableQueue) { [$dyn, $ct, $label] = array_shift($this->vtableQueue); $this->vtable($dyn, $ct, $label); continue; }
-                if ($this->ctorQueue) { [$d, $ft, $label] = array_shift($this->ctorQueue); $this->ctorShim($d, $ft, $label); continue; }
-                if (!$this->queue) { [$t, $label] = array_shift($this->glueQueue); $this->dropGlue($t, $label); continue; }
+                if ($this->vtableQueue) { [$dyn, $ct, $label] = array_shift($this->vtableQueue); $what = "vtable $dyn for $ct"; $this->vtable($dyn, $ct, $label); continue; }
+                if ($this->ctorQueue) { [$d, $ft, $label] = array_shift($this->ctorQueue); $what = "constructor {$d->name}"; $this->ctorShim($d, $ft, $label); continue; }
+                if (!$this->queue) { [$t, $label] = array_shift($this->glueQueue); $what = "drop glue for $t"; $this->dropGlue($t, $label); continue; }
                 [$def, $args, $label] = array_shift($this->queue);
+                $what = ($def->path() ?: $def->name) . ($args ? '<' . implode(', ', array_map(fn($t) => $t->key, $args)) . '>' : '');
                 $this->fn($def, $args, $label);
-                $ok++;
+                $ok[] = $what;
             } catch (RuntimeException $e) {
-                $inst = isset($def) ? ($def->path() ?: $def->name) . ($args ? '<' . implode(', ', array_map(fn($t) => $t->display(), $args)) . '>' : '') : '?';
-                $failed[$inst] = $e->getMessage();
+                $failed[] = [$what, $e->getMessage()];
             }
         }
         return [$ok, $failed];
@@ -338,6 +339,7 @@ final class Backend {
             if ($v instanceof Ty) $v = $this->ty($v)->value; // a const generic parameter
             if (is_array($v) && $v[0] === 'ctor') { $a->movLabel($reg, $this->ctorFor($v[1], $t)); return; }
             if (is_array($v) && $v[0] === 'bytes') { $a->movLabel($reg, $this->str($v[1])); return; }
+            if ($t instanceof TyFloat) { $a->movImm($reg, self::floatBits((float)$v, $t->bits)); return; }
             $a->movImm($reg, is_bool($v) ? (int)$v : (int)$v);
             return;
         }
@@ -387,6 +389,57 @@ final class Backend {
         $this->beforeWrite($s[1]);
         $this->assignStmt($s);
         $this->afterWrite($s[1], $s[2]);
+    }
+
+    // Calling a value of a type with its own Fn / FnMut / FnOnce impl
+    // (core's `IsWhitespace`): `FnMut::call_mut(&mut f, (args..))`, the
+    // arguments passed as one tuple. $fp: a pointer to the value.
+    private function callFnImpl(TyAdt $ft, array $fp, array $ops, Place $dest): void {
+        $a = $this->a;
+        $tupleTy = Ty::tuple(array_map(fn($op) => $this->opTy($op), $ops));
+        $found = null;
+        foreach (['fn_mut' => 'call_mut', 'fn' => 'call', 'fn_once' => 'call_once'] as $lang => $method) {
+            $tr = $this->lower->langItem($lang);
+            $m = $tr?->assoc[$method] ?? null;
+            if ($m === null) continue;
+            try {
+                $found = [$lang, $this->lower->resolveTraitCall($m, [$ft, $tupleTy])];
+                break;
+            } catch (RustError) {
+            }
+        }
+        if ($found === null) throw new RustError("`$ft` cannot be called (no Fn, FnMut or FnOnce impl)");
+        [$lang, [$def, $args]] = $found;
+        $once = $lang === 'fn_once';
+        $selfSize = $once ? self::alignUp($this->layout($ft)->size, 8) : 8;
+        $tl = $this->layout($tupleTy);
+        $total = $selfSize + self::alignUp($tl->size, 8);
+        $pad = ($total + 8) % 16 === 0 ? 0 : 8;
+        $a->subImm(Asm::RSP, $total + $pad);
+        // the receiver: the pointer, or (FnOnce) the value it points to
+        $this->load($fp);
+        if ($once) {
+            $size = $this->layout($ft)->size;
+            if ($size > 0) {
+                $a->movRR(Asm::RSI, Asm::RAX);
+                $a->movRR(Asm::RDI, Asm::RSP);
+                $a->movImm(Asm::RCX, $size);
+                $a->repMovsb();
+            }
+        } else {
+            $a->store(Asm::RSP, 0, Asm::RAX);
+        }
+        foreach ($ops as $i => $op) {
+            $a->lea(Asm::RAX, Asm::RSP, $selfSize + $tl->fields[$i]);
+            $a->push(Asm::RAX);
+            $a->push(Asm::RAX);
+            $this->copyTo($op, $this->opTy($op));
+            $a->addImm(Asm::RSP, 16);
+        }
+        $this->addr($dest);
+        $a->push(Asm::RAX);
+        $a->call($this->instance($def, $args));
+        $a->addImm(Asm::RSP, $total + $pad + 8);
     }
 
     // ---- trait objects ----------------------------------------------------------------------------
@@ -746,6 +799,25 @@ final class Backend {
     private function castTo(array $op, Ty $to): void {
         $a = $this->a;
         $from = $op[0] === 'const' ? $this->ty($op[1]) : $this->placeTy($op[1]);
+        if ($from instanceof TyFloat || $to instanceof TyFloat) {
+            $this->load($op);
+            if ($from instanceof TyFloat && $to instanceof TyFloat) {
+                if ($from->bits !== $to->bits) {
+                    $a->movqToX(0, Asm::RAX);
+                    $a->sse($from->bits === 64, 0x5A, 0, 0);   // cvtsd2ss / cvtss2sd
+                    $a->movqFromX(Asm::RAX, 0);
+                }
+            } elseif ($from instanceof TyFloat && $to instanceof TyInt) {
+                $this->floatToInt($from->bits === 64, $to);
+            } elseif ($to instanceof TyFloat && ($from instanceof TyInt || $from instanceof TyBool || $from instanceof TyChar)) {
+                $this->intToFloat($from instanceof TyInt && $from->signed, $from instanceof TyInt ? $from->bits : 32, $to->bits === 64);
+            } else {
+                throw new RustError("the cast `$from as $to` is not supported by the new pipeline yet");
+            }
+            $a->load(Asm::RDI, Asm::RSP, 0);
+            $a->store(Asm::RDI, 0, Asm::RAX, $this->layout($to)->size);
+            return;
+        }
         // &[T; N] -> &[T]
         // &T / *const T to &dyn Trait: the data pointer and T's vtable for the trait
         if (($to instanceof TyRef || $to instanceof TyPtr) && $to->inner instanceof TyDyn
@@ -842,6 +914,12 @@ final class Backend {
                     else $a->not(Asm::RAX);
                     return;
                 }
+                if ($t instanceof TyFloat) {
+                    // the sign bit
+                    $a->movImm(Asm::RCX, $t->bits === 64 ? PHP_INT_MIN : 0x80000000);
+                    $a->xor(Asm::RAX, Asm::RCX);
+                    return;
+                }
                 $a->neg(Asm::RAX);
                 $this->overflowCheck($t, 'negate');
                 return;
@@ -861,6 +939,7 @@ final class Backend {
         $this->load($x);
         $a->pop(Asm::RCX);
         $a->pop(Asm::RCX);
+        if ($ot instanceof TyFloat) { $this->floatBinary($op, $ot->bits === 64); return; }
         $signed = $this->signed($ot);
         switch ($op) {
             case '+': $a->add(Asm::RAX, Asm::RCX); $this->overflowCheck($ot, 'add'); return;
@@ -916,6 +995,135 @@ final class Backend {
             '>' => $signed ? Asm::G : Asm::A, '>=' => $signed ? Asm::GE : Asm::AE,
         };
         $a->setcc($cc, Asm::RAX);
+    }
+
+    // x in RAX, y in RCX (their bits): the result's bits (or a bool) in RAX.
+    private function floatBinary(string $op, bool $double): void {
+        $a = $this->a;
+        $a->movqToX(0, Asm::RAX);
+        $a->movqToX(1, Asm::RCX);
+        $arith = ['+' => 0x58, '-' => 0x5C, '*' => 0x59, '/' => 0x5E];
+        if (isset($arith[$op])) {
+            $a->sse($double, $arith[$op], 0, 1);
+            $a->movqFromX(Asm::RAX, 0);
+            if (!$double) { $a->movImm(Asm::RCX, 0xFFFFFFFF); $a->and(Asm::RAX, Asm::RCX); }
+            return;
+        }
+        if ($op === '%') {
+            // fmod, which Rust's float % is: x87 fprem until the reduction is complete
+            $a->push(Asm::RCX);                 // [rsp+8]: y
+            $a->push(Asm::RAX);                 // [rsp]: x
+            $a->x87Load($double, Asm::RSP, 8);
+            $a->x87Load($double, Asm::RSP, 0);  // st0 = x, st1 = y
+            $again = $a->label();
+            $a->bind($again);
+            $a->fprem();
+            $a->fnstswAx();
+            $a->testAhImm(4);                   // C2: not done yet
+            $a->jcc(Asm::NE, $again);
+            $a->x87StorePop($double, Asm::RSP, 0);
+            $a->fstpSt0();
+            $a->pop(Asm::RAX);
+            $a->pop(Asm::RCX);
+            if (!$double) { $a->movImm(Asm::RCX, 0xFFFFFFFF); $a->and(Asm::RAX, Asm::RCX); }
+            return;
+        }
+        // unordered (NaN) compares false, except !=
+        switch ($op) {
+            case '<':  $a->ucomis($double, 1, 0); $a->setcc(Asm::A, Asm::RAX); return;
+            case '<=': $a->ucomis($double, 1, 0); $a->setcc(Asm::AE, Asm::RAX); return;
+            case '>':  $a->ucomis($double, 0, 1); $a->setcc(Asm::A, Asm::RAX); return;
+            case '>=': $a->ucomis($double, 0, 1); $a->setcc(Asm::AE, Asm::RAX); return;
+            case '==':
+                $a->ucomis($double, 0, 1);
+                $a->setcc(Asm::E, Asm::RAX);
+                $a->setcc(Asm::NP, Asm::RCX);
+                $a->and(Asm::RAX, Asm::RCX);
+                return;
+            case '!=':
+                $a->ucomis($double, 0, 1);
+                $a->setcc(Asm::NE, Asm::RAX);
+                $a->setcc(Asm::P, Asm::RCX);
+                $a->or(Asm::RAX, Asm::RCX);
+                return;
+        }
+        throw new RustError("`$op` on floats is not supported by the new pipeline yet");
+    }
+
+    // The IEEE bits of $v as an f64 or f32.
+    private static function floatBits(float $v, int $bits): int {
+        return $bits === 64 ? unpack('q', pack('d', $v))[1] : unpack('V', pack('g', $v))[1];
+    }
+
+    // RAX: a float's bits -> the integer of type $to, saturating like `as`
+    // (NaN is 0).
+    private function floatToInt(bool $double, TyInt $to): void {
+        $a = $this->a;
+        $bits = $to->bits;
+        $lo = $to->signed ? -(2 ** ($bits - 1)) : 0;
+        $hiP1 = $to->signed ? 2 ** ($bits - 1) : 2 ** $bits;   // as a float: exact
+        $maxInt = $to->signed ? ($bits === 64 ? PHP_INT_MAX : (1 << ($bits - 1)) - 1) : ($bits === 64 ? -1 : (1 << $bits) - 1);
+        $minInt = $to->signed ? ($bits === 64 ? PHP_INT_MIN : -(1 << ($bits - 1))) : 0;
+        $done = $a->label();
+        $a->movqToX(0, Asm::RAX);
+        $a->movImm(Asm::RAX, 0);
+        $a->ucomis($double, 0, 0);
+        $a->jcc(Asm::P, $done);                               // NaN
+        $a->movImm(Asm::RCX, self::floatBits((float)$lo, $double ? 64 : 32));
+        $a->movqToX(1, Asm::RCX);
+        $a->movImm(Asm::RAX, $minInt);
+        $a->ucomis($double, 1, 0);
+        $a->jcc(Asm::AE, $done);                              // x <= lo
+        $a->movImm(Asm::RCX, self::floatBits((float)$hiP1, $double ? 64 : 32));
+        $a->movqToX(1, Asm::RCX);
+        $a->movImm(Asm::RAX, $maxInt);
+        $a->ucomis($double, 0, 1);
+        $a->jcc(Asm::AE, $done);                              // x >= hi + 1
+        if (!$to->signed && $bits === 64) {
+            // 2^63 <= x < 2^64: convert x - 2^63, then set the top bit
+            $small = $a->label();
+            $a->movImm(Asm::RCX, self::floatBits(2.0 ** 63, $double ? 64 : 32));
+            $a->movqToX(1, Asm::RCX);
+            $a->ucomis($double, 0, 1);
+            $a->jcc(Asm::B, $small);
+            $a->sse($double, 0x5C, 0, 1);
+            $a->cvtFloatToInt($double, Asm::RAX, 0);
+            $a->movImm(Asm::RCX, PHP_INT_MIN);
+            $a->or(Asm::RAX, Asm::RCX);
+            $a->jmp($done);
+            $a->bind($small);
+        }
+        $a->cvtFloatToInt($double, Asm::RAX, 0);
+        $a->bind($done);
+    }
+
+    // RAX: an integer (sign- or zero-extended to 64 bits) -> the float's bits.
+    private function intToFloat(bool $signed, int $fromBits, bool $double): void {
+        $a = $this->a;
+        if ($signed || $fromBits < 64) {
+            $a->cvtIntToFloat($double, 0, Asm::RAX);
+        } else {
+            // u64 above i64::MAX: halve (keeping the low bit), convert, double
+            $neg = $a->label();
+            $done = $a->label();
+            $a->test(Asm::RAX, Asm::RAX);
+            $a->jcc(Asm::S, $neg);
+            $a->cvtIntToFloat($double, 0, Asm::RAX);
+            $a->jmp($done);
+            $a->bind($neg);
+            $a->movRR(Asm::RCX, Asm::RAX);
+            $a->andImm(Asm::RCX, 1);
+            $a->movImm(Asm::RDX, 1);
+            $a->movRR(Asm::R8, Asm::RCX);
+            $a->movRR(Asm::RCX, Asm::RDX);
+            $a->shiftCl(5, Asm::RAX);
+            $a->or(Asm::RAX, Asm::R8);
+            $a->cvtIntToFloat($double, 0, Asm::RAX);
+            $a->sse($double, 0x58, 0, 0);
+            $a->bind($done);
+        }
+        $a->movqFromX(Asm::RAX, 0);
+        if (!$double) { $a->movImm(Asm::RCX, 0xFFFFFFFF); $a->and(Asm::RAX, Asm::RCX); }
     }
 
     // Panics if RAX does not fit type $t (after 64-bit arithmetic on
@@ -1041,6 +1249,9 @@ final class Backend {
                 $callee = [$ft->def->parent?->kind === 'trait' ? 'method' : 'fn', $ft->def, $ft->args];
             } elseif ($ft instanceof TyFnPtr) {
                 $callee = ['ptrat', $callee[1]];
+            } elseif ($ft instanceof TyAdt) {
+                $this->callFnImpl($ft, $callee[1], $ops, $dest);
+                return;
             } else {
                 throw $this->ice("calling a value of type `$ft`");
             }
@@ -1168,7 +1379,93 @@ final class Backend {
         if ($fat) $a->store(Asm::RDI, 8, Asm::RDX);
     }
 
+    // core::intrinsics::atomic_*: one thread only, so plain memory
+    // operations (the orderings in the names change nothing).
+    private function atomic(string $op, array $ops, Place $dest, Ty $t): void {
+        $a = $this->a;
+        $size = $this->layout($t)->size;
+        $signed = $this->signed($t);
+        if ($op === 'fence' || $op === 'singlethreadfence') return;
+        if ($op === 'load') {
+            $this->load($ops[0]);
+            $a->load(Asm::RAX, Asm::RAX, 0, $size, $signed);
+            $this->storeResult($dest);
+            return;
+        }
+        if ($op === 'store') {
+            $this->load($ops[1]);
+            $a->push(Asm::RAX);
+            $this->load($ops[0]);
+            $a->movRR(Asm::RDI, Asm::RAX);
+            $a->pop(Asm::RAX);
+            $a->store(Asm::RDI, 0, Asm::RAX, $size);
+            return;
+        }
+        if ($op === 'cxchg' || $op === 'cxchgweak') {
+            // (ptr, expected, new) -> (the old value, whether it was replaced)
+            $this->load($ops[2]);
+            $a->push(Asm::RAX);
+            $this->load($ops[1]);
+            $a->push(Asm::RAX);
+            $this->load($ops[0]);
+            $a->movRR(Asm::RDI, Asm::RAX);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::RDX);
+            $a->load(Asm::RAX, Asm::RDI, 0, $size, $signed);
+            $fail = $a->label();
+            $done = $a->label();
+            $a->movImm(Asm::R8, 0);
+            $a->cmp(Asm::RAX, Asm::RCX);
+            $a->jcc(Asm::NE, $fail);
+            $a->store(Asm::RDI, 0, Asm::RDX, $size);
+            $a->movImm(Asm::R8, 1);
+            $a->bind($fail);
+            $a->bind($done);
+            $a->push(Asm::RAX);
+            $a->push(Asm::R8);
+            $this->addr($dest);
+            $a->pop(Asm::RCX);
+            $a->pop(Asm::RDX);
+            $a->store(Asm::RAX, 0, Asm::RDX, $size);
+            $a->store(Asm::RAX, $this->layout($this->placeTy($dest))->fields[1], Asm::RCX, 1);
+            return;
+        }
+        // read-modify-write: the old value is the result
+        $this->load($ops[1]);
+        $a->push(Asm::RAX);
+        $this->load($ops[0]);
+        $a->movRR(Asm::RDI, Asm::RAX);
+        $a->pop(Asm::RCX);
+        $a->load(Asm::RAX, Asm::RDI, 0, $size, $signed);
+        $a->movRR(Asm::RDX, Asm::RAX);
+        switch ($op) {
+            case 'xchg': $a->movRR(Asm::RDX, Asm::RCX); break;
+            case 'xadd': $a->add(Asm::RDX, Asm::RCX); break;
+            case 'xsub': $a->sub(Asm::RDX, Asm::RCX); break;
+            case 'and': $a->and(Asm::RDX, Asm::RCX); break;
+            case 'or': $a->or(Asm::RDX, Asm::RCX); break;
+            case 'xor': $a->xor(Asm::RDX, Asm::RCX); break;
+            case 'nand': $a->and(Asm::RDX, Asm::RCX); $a->not(Asm::RDX); break;
+            case 'max': case 'min': case 'umax': case 'umin':
+                $keep = $a->label();
+                $a->cmp(Asm::RDX, Asm::RCX);
+                $cc = match ($op) { 'max' => Asm::GE, 'min' => Asm::LE, 'umax' => Asm::AE, 'umin' => Asm::BE };
+                $a->jcc($cc, $keep);
+                $a->movRR(Asm::RDX, Asm::RCX);
+                $a->bind($keep);
+                break;
+            default:
+                throw new RustError("the intrinsic `atomic_$op` is not supported by the new pipeline yet");
+        }
+        $a->store(Asm::RDI, 0, Asm::RDX, $size);
+        $this->storeResult($dest);
+    }
+
     private function intrinsicCall(string $name, array $ops, Place $dest, array $targs): void {
+        if (preg_match('/^atomic_(load|store|xchg|cxchgweak|cxchg|xadd|xsub|and|or|xor|nand|umax|umin|max|min|fence|singlethreadfence)(_|$)/', $name, $m)) {
+            $this->atomic($m[1], $ops, $dest, $targs[0] ?? Ty::unit());
+            return;
+        }
         $a = $this->a;
         // core's arithmetic intrinsics
         $arith = ['wrapping_add' => '+', 'wrapping_sub' => '-', 'wrapping_mul' => '*', 'unchecked_add' => '+',
@@ -1234,6 +1531,84 @@ final class Backend {
             case 'assert_inhabited':
             case 'assert_zero_valid':
             case 'assert_mem_uninitialized_valid':
+                return;
+            case 'maxnumf64': case 'minnumf64': case 'maxnumf32': case 'minnumf32':
+                // IEEE maxNum / minNum: a NaN operand gives the other one
+                $double = str_ends_with($name, '64');
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->pop(Asm::RCX);
+                $a->movqToX(0, Asm::RAX);
+                $a->movqToX(1, Asm::RCX);
+                $done = $a->label();
+                $takeB = $a->label();
+                $a->ucomis($double, 0, 0);
+                $a->jcc(Asm::P, $takeB);
+                $a->ucomis($double, 1, 1);
+                $a->jcc(Asm::P, $done);                 // RAX is a
+                $a->sse($double, str_starts_with($name, 'max') ? 0x5F : 0x5D, 0, 1);
+                $a->movqFromX(Asm::RAX, 0);
+                $a->jmp($done);
+                $a->bind($takeB);
+                $a->movRR(Asm::RAX, Asm::RCX);
+                $a->bind($done);
+                if (!$double) { $a->movImm(Asm::RCX, 0xFFFFFFFF); $a->and(Asm::RAX, Asm::RCX); }
+                $this->storeResult($dest);
+                return;
+            case 'fabsf64': case 'fabsf32':
+                $this->load($ops[0]);
+                $a->movImm(Asm::RCX, $name === 'fabsf64' ? PHP_INT_MAX : 0x7FFFFFFF);
+                $a->and(Asm::RAX, Asm::RCX);
+                $this->storeResult($dest);
+                return;
+            case 'copysignf64': case 'copysignf32':
+                $sign = $name === 'copysignf64' ? PHP_INT_MIN : 0x80000000;
+                $this->load($ops[1]);
+                $a->movImm(Asm::RCX, $sign);
+                $a->and(Asm::RAX, Asm::RCX);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->movImm(Asm::RCX, $name === 'copysignf64' ? PHP_INT_MAX : 0x7FFFFFFF);
+                $a->and(Asm::RAX, Asm::RCX);
+                $a->pop(Asm::RCX);
+                $a->or(Asm::RAX, Asm::RCX);
+                $this->storeResult($dest);
+                return;
+            case 'sqrtf64': case 'sqrtf32':
+                $this->load($ops[0]);
+                $a->movqToX(0, Asm::RAX);
+                $a->sse($name === 'sqrtf64', 0x51, 0, 0);
+                $a->movqFromX(Asm::RAX, 0);
+                if ($name === 'sqrtf32') { $a->movImm(Asm::RCX, 0xFFFFFFFF); $a->and(Asm::RAX, Asm::RCX); }
+                $this->storeResult($dest);
+                return;
+            case 'float_to_int_unchecked':
+                // (the value is in range: undefined behaviour otherwise)
+                $this->load($ops[0]);
+                $a->movqToX(0, Asm::RAX);
+                $a->cvtFloatToInt($targs[0] instanceof TyFloat && $targs[0]->bits === 64, Asm::RAX, 0);
+                $this->storeResult($dest);
+                return;
+            case 'write_bytes':
+                // (dst: *mut T, val: u8, count): count * size_of::<T>() bytes
+                $size = $this->layout($targs[0])->size;
+                $this->load($ops[2]);
+                $a->imulImm(Asm::RAX, Asm::RAX, $size);
+                $a->push(Asm::RAX);
+                $this->load($ops[1]);
+                $a->push(Asm::RAX);
+                $this->load($ops[0]);
+                $a->movRR(Asm::RDI, Asm::RAX);
+                $a->pop(Asm::RAX);
+                $a->pop(Asm::RCX);
+                $a->repStosb();
+                return;
+            case 'type_name':
+                $s = $this->ty($targs[0])->display();
+                $a->movLabel(Asm::RAX, $this->str($s));
+                $a->movImm(Asm::RDX, strlen($s));
+                $this->storeResult($dest, true);
                 return;
             case 'ptr_guaranteed_cmp':
                 // at run time the addresses are known: 1 if equal, 0 if not (2: unknown)
