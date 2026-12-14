@@ -10,6 +10,9 @@ class Parser {
     private array $struct_names = [];
     private array $enum_names   = [];
     private array $last_type_bounds = [];
+    // > 0 while parsing inside `unsafe { }` or an `unsafe fn`; every `*` parsed
+    // there is marked, so the checker can require unsafe for raw pointers.
+    private int   $unsafe_depth = 0;
 
     public function __construct(array $tokens, array $extra_struct_names = [], array $extra_enum_names = []) {
         $this->tokens = $tokens;
@@ -76,7 +79,7 @@ class Parser {
         $consts    = [];
         $statics   = [];
         while (!$this->check(Token::EOF)) {
-            $this->skipAttributes();
+            $derives = $this->skipAttributes();
             $is_pub = false;
             if ($this->check(Token::PUB)) {
                 $is_pub = true;
@@ -89,9 +92,13 @@ class Parser {
             } elseif ($this->check(Token::TRAIT)) {
                 $traits[] = $this->parseTrait($is_pub);
             } elseif ($this->check(Token::STRUCT)) {
-                $structs[] = $this->parseStruct($is_pub);
+                $sd = $this->parseStruct($is_pub);
+                $sd->derives = $derives;
+                $structs[] = $sd;
             } elseif ($this->check(Token::ENUM)) {
-                $enums[] = $this->parseEnum($is_pub);
+                $ed = $this->parseEnum($is_pub);
+                $ed->derives = $derives;
+                $enums[] = $ed;
             } elseif ($this->check(Token::IMPL)) {
                 $impls[] = $this->parseImpl();
             } elseif ($this->check(Token::CONST)) {
@@ -104,7 +111,7 @@ class Parser {
             } elseif ($this->check(Token::STATIC)) {
                 $statics[] = $this->parseStaticItem();
             } else {
-                $functions[] = $this->parseFunction($is_pub);
+                $functions[] = $this->parseMaybeUnsafeFunction($is_pub);
             }
         }
         return new ProgramNode($functions, $structs, $impls, $enums, $mod_decls, $uses, $traits, $consts, $statics);
@@ -204,6 +211,18 @@ class Parser {
             } elseif ($pat_token->type === Token::INT_LIT) {
                 $this->pos++;
                 $int_lit = $pat_token->value;
+            } elseif ($pat_token->type === Token::IDENT
+                && in_array($pat_token->value, ['Some', 'None', 'Ok', 'Err'], true)
+                && ($this->tokens[$this->pos + 1] ?? null)?->type !== Token::DCOLON) {
+                // The prelude variants need no `Option::` / `Result::` path;
+                // the enum comes from the type of the value being matched.
+                $this->pos++;
+                $variant_name = $pat_token->value;
+                if ($this->check(Token::LPAREN)) {
+                    $this->pos++;
+                    $binding = $this->expect(Token::IDENT)->value;
+                    $this->expect(Token::RPAREN);
+                }
             } else {
                 $enum_name    = $this->expect(Token::IDENT)->value;
                 if ($this->check(Token::DCOLON) && ($enum_name === 'Option' || $enum_name === 'Result')) {
@@ -235,9 +254,13 @@ class Parser {
 
             if ($this->check(Token::LBRACE)) {
                 $body = $this->parseBlock();
+            } elseif ($this->check(Token::MACRO)) {
+                // `Ok(v) => println!("{}", v),`: a unit-valued arm.
+                $body = [$this->parseMacroCall(false)];
+                if ($this->check(Token::COMMA)) $this->pos++;
             } else {
                 $expr = $this->parseExpr();
-                $body = [new ReturnNode($expr, $expr->line)];
+                $body = [new ReturnNode($expr, $expr->line, true)];
                 if ($this->check(Token::COMMA)) $this->pos++;
             }
 
@@ -326,7 +349,7 @@ class Parser {
                 $fn_pub = true;
                 $this->pos++;
             }
-            $functions[] = $this->parseFunction($fn_pub);
+            $functions[] = $this->parseMaybeUnsafeFunction($fn_pub);
         }
         $this->expect(Token::RBRACE);
         return new ImplNode($struct_name, $functions, $line, $type_params, $trait_name, $type_bounds);
@@ -354,6 +377,18 @@ class Parser {
         }
         $this->expect(Token::RBRACE);
         return new StructDefNode($name, $fields, $line, $type_params, $is_pub);
+    }
+
+    // The body of an `unsafe fn` is an unsafe context, as in Rust 2021.
+    private function parseMaybeUnsafeFunction(bool $is_pub): FunctionNode {
+        if (!$this->check(Token::UNSAFE)) return $this->parseFunction($is_pub);
+        $this->pos++;
+        $this->unsafe_depth++;
+        try {
+            return $this->parseFunction($is_pub);
+        } finally {
+            $this->unsafe_depth--;
+        }
     }
 
     private function parseFunction(bool $is_pub = false): FunctionNode {
@@ -407,10 +442,27 @@ class Parser {
         $this->expect(Token::LBRACE);
         $stmts = [];
         while (!$this->check(Token::RBRACE) && !$this->check(Token::EOF)) {
+            // An `unsafe { ... }` statement has no node of its own: its
+            // statements join this block, with their derefs marked unsafe.
+            if ($this->check(Token::UNSAFE) && ($this->tokens[$this->pos + 1] ?? null)?->type === Token::LBRACE) {
+                $this->pos++;
+                array_push($stmts, ...$this->parseUnsafeBlock());
+                if ($this->check(Token::SEMICOLON)) $this->pos++;
+                continue;
+            }
             $stmts[] = $this->parseStatement();
         }
         $this->expect(Token::RBRACE);
         return $stmts;
+    }
+
+    private function parseUnsafeBlock(): array {
+        $this->unsafe_depth++;
+        try {
+            return $this->parseBlock();
+        } finally {
+            $this->unsafe_depth--;
+        }
     }
 
     private function parseStatement(): mixed {
@@ -502,7 +554,7 @@ class Parser {
             $this->pos++;
             $value = $this->parseExpr();
             $this->expect(Token::SEMICOLON);
-            return new DerefAssignNode($expr->operand, $value, $line);
+            return new DerefAssignNode($expr->operand, $value, $line, $expr->in_unsafe);
         }
 
         if ($expr instanceof FieldAccessNode && $this->check(Token::EQ)) {
@@ -522,27 +574,29 @@ class Parser {
         }
 
         if ($this->check(Token::RBRACE)) {
-            return new ReturnNode($expr, $expr->line);
+            return new ReturnNode($expr, $expr->line, true);
         }
 
         $this->expect(Token::SEMICOLON);
         return new ExprStmtNode($expr, $expr->line);
     }
 
-    private function parseMacroCall(): mixed {
+    // $statement: the call ends in `;`, as a statement does; a match arm has
+    // none.
+    private function parseMacroCall(bool $statement = true): mixed {
         $token = $this->expect(Token::MACRO);
         if ($token->value !== 'println') {
             throw new RuntimeException("Unknown macro '{$token->value}!' at " . $token->location());
         }
-        return $this->parsePrintln($token->line);
+        return $this->parsePrintln($token->line, $statement);
     }
 
-    private function parsePrintln(int $line): PrintlnNode {
+    private function parsePrintln(int $line, bool $statement = true): PrintlnNode {
         $this->expect(Token::LPAREN);
 
         if ($this->check(Token::RPAREN)) {
             $this->expect(Token::RPAREN);
-            $this->expect(Token::SEMICOLON);
+            if ($statement) $this->expect(Token::SEMICOLON);
             return new PrintlnNode(["\n"], $line);
         }
 
@@ -555,7 +609,7 @@ class Parser {
         }
 
         $this->expect(Token::RPAREN);
-        $this->expect(Token::SEMICOLON);
+        if ($statement) $this->expect(Token::SEMICOLON);
 
         $format_parts = explode('{}', $format);
         $expected_args = count($format_parts) - 1;
@@ -835,7 +889,7 @@ class Parser {
             $line = $this->current()->line;
             $this->pos++;
             $operand = $this->parseUnary();
-            return new DerefNode($operand, $line);
+            return new DerefNode($operand, $line, $this->unsafe_depth > 0);
         }
         if ($this->check(Token::AMP)) {
             $tok = $this->current();
@@ -886,6 +940,24 @@ class Parser {
             return $this->parseMatch();
         }
 
+        // `unsafe { expr }` as a value: only a single expression is supported.
+        if ($token->type === Token::UNSAFE) {
+            $this->pos++;
+            $body = $this->parseUnsafeBlock();
+            if (count($body) !== 1 || !($body[0] instanceof ReturnNode) || $body[0]->value === null) {
+                throw new RuntimeException("An unsafe block used as a value must hold a single expression at " . $token->location());
+            }
+            $expr = $body[0]->value;
+            while ($this->check(Token::LBRACKET)) {
+                $idx_line = $this->current()->line;
+                $this->pos++;
+                $idx = $this->parseExpr();
+                $this->expect(Token::RBRACKET);
+                $expr = new IndexNode($expr, $idx, $idx_line);
+            }
+            return $expr;
+        }
+
         if ($token->type === Token::IDENT || $token->type === Token::SELF) {
             $this->pos++;
             if ($token->value === 'size_of' && $this->check(Token::DCOLON)) {
@@ -896,6 +968,25 @@ class Parser {
                 $this->expect(Token::LPAREN);
                 $this->expect(Token::RPAREN);
                 return new SizeOfNode($inner_type, $token->line);
+            }
+            // Prelude variants without a path: `Some(x)`, `Ok(x)`, `Err(e)`,
+            // `None`. Which Option/Result they are is settled by the checker
+            // from the expected type or the payload.
+            if ($token->type === Token::IDENT && !$this->check(Token::DCOLON)) {
+                $prelude = ['Some' => 'Option', 'None' => 'Option', 'Ok' => 'Result', 'Err' => 'Result'];
+                $enum = $prelude[$token->value] ?? null;
+                if ($enum !== null && ($token->value === 'None') !== $this->check(Token::LPAREN)) {
+                    $args = [];
+                    if ($this->check(Token::LPAREN)) {
+                        $this->pos++;
+                        while (!$this->check(Token::RPAREN)) {
+                            $args[] = $this->parseExpr();
+                            if ($this->check(Token::COMMA)) $this->pos++;
+                        }
+                        $this->expect(Token::RPAREN);
+                    }
+                    return new EnumVariantNode($enum, $token->value, $args, $token->line);
+                }
             }
             $builtin_enum_type = $this->tryParseBuiltinEnumType($token->value);
             if ($builtin_enum_type !== null) {
@@ -1090,7 +1181,7 @@ class Parser {
             $body = $this->parseBlock();
         } else {
             $expr = $this->parseExpr();
-            $body = [new ReturnNode($expr, $expr->line)];
+            $body = [new ReturnNode($expr, $expr->line, true)];
         }
         return new ClosureNode([], $body, $line);
     }
@@ -1113,7 +1204,7 @@ class Parser {
             $body = $this->parseBlock();
         } else {
             $expr = $this->parseExpr();
-            $body = [new ReturnNode($expr, $expr->line)];
+            $body = [new ReturnNode($expr, $expr->line, true)];
         }
         return new ClosureNode($params, $body, $line);
     }
@@ -1256,20 +1347,28 @@ class Parser {
         return null;
     }
 
-    private function skipAttributes(): void {
+    // Skips `#[...]` / `#![...]` attributes and returns the trait names of any
+    // `#[derive(...)]` among them; everything else in an attribute is ignored.
+    private function skipAttributes(): array {
+        $derives = [];
         while ($this->check(Token::HASH)) {
             $this->pos++;
             if ($this->check(Token::BANG)) {
                 $this->pos++;
             }
             $this->expect(Token::LBRACKET);
+            $is_derive = $this->check(Token::IDENT) && $this->current()->value === 'derive';
             $depth = 1;
             while ($depth > 0 && !$this->check(Token::EOF)) {
                 if ($this->check(Token::LBRACKET)) $depth++;
                 elseif ($this->check(Token::RBRACKET)) $depth--;
+                elseif ($is_derive && $this->check(Token::IDENT) && $this->current()->value !== 'derive') {
+                    $derives[] = $this->current()->value;
+                }
                 $this->pos++;
             }
         }
+        return $derives;
     }
 
     private function expect(string $type): Token {

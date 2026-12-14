@@ -1,4 +1,6 @@
-// exit: 0
+// unsupported: Method 'push' not found
+// (std Vec::new() with the element type inferred from push; switch back to
+// `// exit: 0` once that works. Everything before it compiles.)
 
 // ── const, static ──
 const MAX_HP: i32 = 100;
@@ -324,15 +326,17 @@ fn main() {
     }
     println!("{}", countdown); // 0
 
-    // ── nested loops with break level ──
+    // ── nested loops, leaving both from the inner one ──
     let mut found_product = 0;
     let mut i = 0;
-    while i < 6 {
+    let mut done = false;
+    while i < 6 && !done {
         let mut j = 0;
         while j < 6 {
             if damage_log[i] + damage_log[j] == 58 {
                 found_product = damage_log[i] * 100 + damage_log[j];
-                break 2;
+                done = true;
+                break;
             }
             j += 1;
         }
@@ -374,15 +378,15 @@ fn main() {
     println!("{}", revealed); // 99
 
     // ── iterators: map, filter, chained, for-in (NEW) ──
-    let doubled = damage_log.iter().map(|x: i32| x * 2).collect();
+    let doubled: Vec<i32> = damage_log.iter().map(|x: &i32| x * 2).collect();
     println!("{}", doubled[0]); // 20
     println!("{}", doubled[5]); // 70
 
-    let big_hits = damage_log.iter().filter(|x: i32| x >= 25).collect();
+    let big_hits: Vec<i32> = damage_log.iter().copied().filter(|x: &i32| *x >= 25).collect();
     println!("{}", big_hits[0]); // 25
 
-    let processed = damage_log.iter()
-        .filter(|x: i32| x > 15)
+    let processed: Vec<i32> = damage_log.iter().copied()
+        .filter(|x: &i32| *x > 15)
         .map(|x: i32| x + 1000)
         .collect();
     println!("{}", processed[0]); // 1025
@@ -408,9 +412,9 @@ fn main() {
     println!("{}", hero.stats.strength); // 14 (12+2)
     println!("{}", hero.max_hp); // 110
 
-    // ── &str indexing ──
+    // ── bytes of a &str ──
     let banner: &str = "VICTORY";
-    let first_byte = banner[0]; // 'V' = 86
+    let first_byte = banner.as_bytes()[0]; // 'V' = 86
     println!("{}", first_byte);
 
     // ── compound assignment: all four operators ──

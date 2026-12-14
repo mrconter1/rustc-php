@@ -41,6 +41,34 @@ trait CodeGenTypes {
         return 8;
     }
 
+    // One-register values that a `&T` to them reads as: a reference variable of
+    // such a type is loaded through on every read, so a function returning
+    // `&T` returns the value, and `*` on the result is the value itself.
+    private function isScalarType(string $type): bool {
+        return in_array($type, ['i8', 'i16', 'i32', 'i64', 'isize', 'u8', 'u16', 'u32', 'u64', 'usize', 'bool', 'char'], true);
+    }
+
+    // A call returning `&i32` produces the i32 (see isScalarType).
+    private function valueOfReturn(string $type): string {
+        if (str_starts_with($type, '&') && !str_starts_with($type, '&mut ') && $this->isScalarType(substr($type, 1))) {
+            return substr($type, 1);
+        }
+        return $type;
+    }
+
+    // Is this a call whose signature returns a shared `&` to a scalar?
+    private function returnsScalarRef(mixed $expr): bool {
+        if ($expr instanceof CallNode) {
+            $ret = $this->func_sigs[$expr->name]['return_type'] ?? null;
+        } elseif ($expr instanceof MethodCallNode) {
+            $base = preg_replace('/^&(mut )?/', '', $this->exprType($expr->receiver));
+            $ret = $this->func_sigs["$base::{$expr->method_name}"]['return_type'] ?? null;
+        } else {
+            return false;
+        }
+        return $ret !== null && $ret !== $this->valueOfReturn($ret);
+    }
+
     private function isFatType(string $type): bool {
         if ($type === 'String') return true;
         if ($type === 'str' || $type === '&str' || $type === '&mut str') return true;
@@ -82,6 +110,11 @@ trait CodeGenTypes {
         }
         if ($expr instanceof TupleIndexNode) {
             $obj_type = $this->exprType($expr->object);
+            // `.0` on a tuple struct is its field named "0".
+            $struct = preg_replace('/^&(mut )?/', '', $obj_type);
+            if (isset($this->struct_defs[$struct])) {
+                return $this->exprType(new FieldAccessNode($expr->object, (string)$expr->index, $expr->line));
+            }
             $elements = $this->tupleElementTypes($obj_type);
             if ($elements !== null && isset($elements[$expr->index])) return $elements[$expr->index];
             return 'i32';
@@ -146,7 +179,13 @@ trait CodeGenTypes {
             if (str_starts_with($inner_type, '&')) return substr($inner_type, 1);
             return $inner_type;
         }
-        if ($expr instanceof BinaryOpNode) return 'i32';
+        if ($expr instanceof BinaryOpNode) {
+            if (in_array($expr->op, ['==', '!=', '<', '>', '<=', '>=', '&&', '||'], true)) return 'bool';
+            return 'i32';
+        }
+        if ($expr instanceof UnaryOpNode) {
+            return $expr->op === '!' && $this->exprType($expr->operand) === 'bool' ? 'bool' : 'i32';
+        }
         if ($expr instanceof IndexNode) {
             $obj_type = $this->exprType($expr->object);
             if ($obj_type === '&str' || $obj_type === '&mut str' || $obj_type === 'str') return 'i32';
@@ -187,7 +226,7 @@ trait CodeGenTypes {
                 return 'Box<' . $this->exprType($expr->args[0]) . '>';
             }
             if (isset($this->func_sigs[$expr->name])) {
-                return $this->func_sigs[$expr->name]['return_type'] ?? 'i32';
+                return $this->valueOfReturn($this->func_sigs[$expr->name]['return_type'] ?? 'i32');
             }
             return 'i32';
         }
@@ -197,7 +236,7 @@ trait CodeGenTypes {
             if (str_starts_with($base_type, '&mut ')) $base_type = substr($base_type, 5);
             elseif (str_starts_with($base_type, '&')) $base_type = substr($base_type, 1);
             $mangled = "$base_type::{$expr->method_name}";
-            return $this->func_sigs[$mangled]['return_type'] ?? 'i32';
+            return $this->valueOfReturn($this->func_sigs[$mangled]['return_type'] ?? 'i32');
         }
         return 'i32';
     }

@@ -87,6 +87,7 @@ class EnumDefNode {
     public array  $variants; // [['name' => string, 'fields' => [string, ...]], ...]
     public bool   $is_pub;
     public int    $line;
+    public array  $derives = []; // trait names from #[derive(...)]
     public function __construct(string $name, array $variants, int $line, bool $is_pub = false) {
         $this->name     = $name;
         $this->variants = $variants;
@@ -145,6 +146,7 @@ class StructDefNode {
     public bool    $is_pub;
     public ?string $module;
     public int     $line;
+    public array   $derives = []; // trait names from #[derive(...)], e.g. ['Clone', 'Copy']
     public function __construct(string $name, array $fields, int $line, array $type_params = [], bool $is_pub = false, ?string $module = null) {
         $this->name        = $name;
         $this->fields      = $fields;
@@ -218,7 +220,12 @@ class FunctionNode {
 class ReturnNode {
     public mixed $value;
     public int   $line;
-    public function __construct(mixed $value, int $line) {
+    // true for a block's trailing expression (`{ ...; x }`, `=> x`, `|a| x`),
+    // which is the value of that block; false for an explicit `return x;`,
+    // which leaves the function.
+    public bool  $is_tail;
+    public function __construct(mixed $value, int $line, bool $is_tail = false) {
+        $this->is_tail = $is_tail;
         $this->value = $value;
         $this->line  = $line;
     }
@@ -483,7 +490,9 @@ class BorrowNode {
 class DerefNode {
     public mixed $operand;
     public int   $line;
-    public function __construct(mixed $operand, int $line) {
+    public bool  $in_unsafe; // written inside `unsafe { }` or an `unsafe fn`
+    public function __construct(mixed $operand, int $line, bool $in_unsafe = false) {
+        $this->in_unsafe = $in_unsafe;
         $this->operand = $operand;
         $this->line    = $line;
     }
@@ -504,7 +513,9 @@ class DerefAssignNode {
     public mixed $operand;
     public mixed $value;
     public int   $line;
-    public function __construct(mixed $operand, mixed $value, int $line) {
+    public bool  $in_unsafe;
+    public function __construct(mixed $operand, mixed $value, int $line, bool $in_unsafe = false) {
+        $this->in_unsafe = $in_unsafe;
         $this->operand = $operand;
         $this->value   = $value;
         $this->line    = $line;

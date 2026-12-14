@@ -1,5 +1,5 @@
-// stdout: 1
-// stdout: 0
+// stdout: true
+// stdout: false
 fn is_even(n: i32) -> bool {
     return n % 2 == 0;
 }

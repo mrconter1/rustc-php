@@ -2,7 +2,7 @@
 // stdout: 20
 // stdout: 10
 
-fn swap<T>(a: &mut T, b: &mut T) {
+fn swap<T: Copy>(a: &mut T, b: &mut T) {
     let tmp = *a;
     *a = *b;
     *b = tmp;

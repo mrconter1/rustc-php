@@ -263,8 +263,23 @@ class Monomorphizer {
         }
     }
 
+    private const PRIMITIVES = ['i32', 'bool', 'u8', 'u16', 'u32', 'u64', 'u128', 'usize', 'i8', 'i16', 'i64', 'i128', 'isize'];
+
     private function typeImplementsTrait(string $type, string $trait_name): bool {
         if (isset($this->trait_impls[$trait_name][$type])) return true;
+        // Built-in marker traits: primitives, shared references and raw
+        // pointers are Copy and Clone, String is Clone, every type here is
+        // Sized, and a struct or enum has what it derives.
+        if ($trait_name === 'Sized') return true;
+        if ($trait_name === 'Copy' || $trait_name === 'Clone') {
+            $is_ref = str_starts_with($type, '&') && !str_starts_with($type, '&mut ');
+            $is_ptr = str_starts_with($type, '*const ') || str_starts_with($type, '*mut ');
+            if (in_array($type, self::PRIMITIVES, true) || $is_ref || $is_ptr) return true;
+            if ($trait_name === 'Clone' && $type === 'String') return true;
+            foreach ([...$this->concrete_structs, ...$this->concrete_enums] as $def) {
+                if ($def->name === $type) return in_array($trait_name, $def->derives, true);
+            }
+        }
         foreach ($this->trait_impls[$trait_name] ?? [] as $key => $v) {
             if (str_starts_with($key, '__generic__')) {
                 $base = substr($key, strlen('__generic__'));
@@ -538,6 +553,8 @@ class Monomorphizer {
                 if ($concrete !== null) {
                     $map[$bare] = $concrete;
                 }
+            } elseif ($concrete !== null && str_starts_with($bare, '(')) {
+                $this->unifyTuple($bare, $concrete, $fn->type_params, $map);
             } elseif ($concrete !== null && str_contains($bare, '<')) {
                 $inner = $this->extractGenericArg($bare);
                 if ($inner !== null) {
@@ -555,6 +572,19 @@ class Monomorphizer {
         }
         if (count($map) !== count($fn->type_params)) return null;
         return $map;
+    }
+
+    // (T,(U,bool)) against (i32,(u8,bool)) binds T and U.
+    private function unifyTuple(string $pattern, string $concrete, array $type_params, array &$map): void {
+        if (in_array($pattern, $type_params, true)) {
+            $map[$pattern] = $concrete;
+            return;
+        }
+        if (!str_starts_with($pattern, '(') || !str_starts_with($concrete, '(')) return;
+        $ps = $this->tupleElementTypes($pattern);
+        $cs = $this->tupleElementTypes($concrete);
+        if ($ps === null || $cs === null || count($ps) !== count($cs)) return;
+        foreach ($ps as $i => $p) $this->unifyTuple($p, $cs[$i], $type_params, $map);
     }
 
     private function getConcreteTypeArgs(string $concrete): ?array {
@@ -598,6 +628,11 @@ class Monomorphizer {
                 if ($arg_type !== null) {
                     return $this->mangleStruct($parts[0], [$arg_type]);
                 }
+            }
+            // A call to an ordinary function has its declared return type
+            // (`twice(f0(1, 2))` could not infer T; found by tools/diff-fuzz.php).
+            foreach ($this->concrete_fns as $fn) {
+                if ($fn->name === $expr->name && empty($fn->type_params)) return $fn->return_type;
             }
             return null;
         }
@@ -652,7 +687,7 @@ class Monomorphizer {
             return new AssignNode($stmt->name, $this->rewriteExprForClosure($stmt->value, $param_name_to_call), $stmt->line);
         }
         if ($stmt instanceof ReturnNode) {
-            return new ReturnNode($stmt->value !== null ? $this->rewriteExprForClosure($stmt->value, $param_name_to_call) : null, $stmt->line);
+            return new ReturnNode($stmt->value !== null ? $this->rewriteExprForClosure($stmt->value, $param_name_to_call) : null, $stmt->line, $stmt->is_tail);
         }
         if ($stmt instanceof ExprStmtNode) {
             return new ExprStmtNode($this->rewriteExprForClosure($stmt->expr, $param_name_to_call), $stmt->line);
@@ -738,7 +773,7 @@ class Monomorphizer {
             return new BorrowNode($this->rewriteExprForClosure($expr->operand, $param_name_to_call), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExprForClosure($expr->operand, $param_name_to_call), $expr->line);
+            return new DerefNode($this->rewriteExprForClosure($expr->operand, $param_name_to_call), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof FieldAccessNode) {
             return new FieldAccessNode($this->rewriteExprForClosure($expr->object, $param_name_to_call), $expr->field_name, $expr->line);
@@ -799,7 +834,9 @@ class Monomorphizer {
             $new_fields[] = ['name' => $f['name'], 'type' => $this->substituteType($f['type'], $map)];
         }
 
-        $this->concrete_structs[] = new StructDefNode($mangled, $new_fields, $sd->line, [], $sd->is_pub, $sd->module);
+        $concrete = new StructDefNode($mangled, $new_fields, $sd->line, [], $sd->is_pub, $sd->module);
+        $concrete->derives = $sd->derives;
+        $this->concrete_structs[] = $concrete;
     }
 
     private function emitImpl(int $impl_idx, array $map): void {
@@ -922,7 +959,7 @@ class Monomorphizer {
             return new DerefAssignNode(
                 $this->substituteExpr($stmt->operand, $map),
                 $this->substituteExpr($stmt->value, $map),
-                $stmt->line
+                $stmt->line, $stmt->in_unsafe
             );
         }
         if ($stmt instanceof IndexAssignNode) {
@@ -936,7 +973,7 @@ class Monomorphizer {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->substituteExpr($stmt->value, $map) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {
@@ -1049,7 +1086,7 @@ class Monomorphizer {
             return new BorrowNode($this->substituteExpr($expr->operand, $map), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->substituteExpr($expr->operand, $map), $expr->line);
+            return new DerefNode($this->substituteExpr($expr->operand, $map), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof FieldAccessNode) {
             return new FieldAccessNode($this->substituteExpr($expr->object, $map), $expr->field_name, $expr->line);
@@ -1160,7 +1197,7 @@ class Monomorphizer {
         if ($stmt instanceof DerefAssignNode) {
             return new DerefAssignNode(
                 $this->rewriteExpr($stmt->operand, null),
-                $this->rewriteExpr($stmt->value, null), $stmt->line
+                $this->rewriteExpr($stmt->value, null), $stmt->line, $stmt->in_unsafe
             );
         }
         if ($stmt instanceof IndexAssignNode) {
@@ -1172,7 +1209,7 @@ class Monomorphizer {
         }
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
-                $stmt->value !== null ? $this->rewriteExpr($stmt->value, null) : null, $stmt->line
+                $stmt->value !== null ? $this->rewriteExpr($stmt->value, null) : null, $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {
@@ -1346,7 +1383,7 @@ class Monomorphizer {
             return new BorrowNode($this->rewriteExpr($expr->operand, null), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExpr($expr->operand, null), $expr->line);
+            return new DerefNode($this->rewriteExpr($expr->operand, null), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof FieldAccessNode) {
             return new FieldAccessNode($this->rewriteExpr($expr->object, null), $expr->field_name, $expr->line);

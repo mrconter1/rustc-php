@@ -186,6 +186,11 @@ trait CodeGenStmt {
                         $field_off = $sd['field_offsets'][$f['name']];
                         $this->asm->store(X86::R9, $field_off, X86::RAX);
                     }
+                } elseif ($this->scalar_ref_return) {
+                    $saved = $this->in_ref_return;
+                    $this->in_ref_return = true;
+                    $this->generateReturnedValue($stmt->value);
+                    $this->in_ref_return = $saved;
                 } else {
                     $this->generateExpr($stmt->value);
                 }
@@ -338,6 +343,8 @@ trait CodeGenStmt {
                 $this->generateExpr($part);
                 if ($type === 'String' || $type === '&str' || $type === '&mut str' || $type === 'str') {
                     $this->emitPrintString();
+                } elseif ($type === 'bool') {
+                    $this->emitPrintBool();
                 } else {
                     $this->emitPrintInt();
                 }
@@ -361,6 +368,17 @@ trait CodeGenStmt {
         $this->asm->mov_imm32(X86::RAX, 1);
         $this->asm->mov_imm32(X86::RDI, 1);
         $this->asm->syscall();
+    }
+
+    // Rust prints a bool as `true` / `false`, not as 1 / 0.
+    private function emitPrintBool(): void {
+        $this->asm->test(X86::RAX, X86::RAX);
+        $jz_patch = $this->asm->jz_rel32();
+        $this->emitWriteString('true');
+        $jmp_patch = $this->asm->jmp_rel32();
+        $this->asm->patch32($jz_patch, $this->asm->pos() - $jz_patch - 4);
+        $this->emitWriteString('false');
+        $this->asm->patch32($jmp_patch, $this->asm->pos() - $jmp_patch - 4);
     }
 
     private function emitPrintInt(): void {

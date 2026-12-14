@@ -63,6 +63,18 @@ trait CodeGenExpr {
 
         if ($expr instanceof CastNode) {
             $this->generateExpr($expr->expr);
+            // Integer casts truncate to the target width and then zero- or
+            // sign-extend, as Rust's `as` does (`-24 as u8` is 232). Values
+            // live in 64-bit registers, so 64-bit targets need nothing.
+            // (Casts were no-ops until 2026-09-28; found by tools/diff-fuzz.php.)
+            switch ($expr->target_type) {
+                case 'u8':  $this->asm->movzx_rax_al(); break;
+                case 'u16': $this->asm->movzx_rax_ax(); break;
+                case 'u32': $this->asm->mov_eax_eax(); break;
+                case 'i8':  $this->asm->movsx_rax_al(); break;
+                case 'i16': $this->asm->movsx_rax_ax(); break;
+                case 'i32': $this->asm->movsxd_rax_eax(); break;
+            }
             return;
         }
 
@@ -96,7 +108,12 @@ trait CodeGenExpr {
                 $inner = $var['type'];
                 if (str_starts_with($inner, '&mut ')) $inner = substr($inner, 5);
                 else $inner = substr($inner, 1);
-                if (!isset($this->struct_defs[$inner]) && !isset($this->enum_defs[$inner])) {
+                if ($this->tupleElementTypes($inner) !== null && $this->isFatType($inner)) {
+                    // a pair travels in RAX:RDX; through a reference, load both
+                    // (`.1` of a `&(i32, i32)` read a stale RDX until 2026-09-28)
+                    $this->asm->load(X86::RDX, X86::RAX, 8);
+                    $this->asm->load(X86::RAX, X86::RAX, 0);
+                } elseif (!isset($this->struct_defs[$inner]) && !isset($this->enum_defs[$inner])) {
                     $this->asm->load(X86::RAX, X86::RAX, 0);
                 }
             }
@@ -127,6 +144,12 @@ trait CodeGenExpr {
         }
 
         if ($expr instanceof TupleIndexNode) {
+            // `.0` on a tuple struct is its field named "0".
+            $struct = preg_replace('/^&(mut )?/', '', $this->exprType($expr->object));
+            if (isset($this->struct_defs[$struct])) {
+                $this->generateExpr(new FieldAccessNode($expr->object, (string)$expr->index, $expr->line));
+                return;
+            }
             $this->generateExpr($expr->object);
             if ($expr->index === 1) {
                 $this->asm->mov(X86::RAX, X86::RDX);
@@ -174,6 +197,8 @@ trait CodeGenExpr {
                 $var = $this->vars[$name];
                 $this->asm->load(X86::RAX, X86::RBP, -$var['offset']);
                 $inner_type = $var['type'];
+                // A variable bound to a call returning `&i32` holds the i32.
+                if ($this->isScalarType($inner_type)) return;
                 if (preg_match('/^Box<.+>$/', $inner_type)) {
                     $this->asm->load(X86::RAX, X86::RAX, 0);
                     return;
@@ -195,7 +220,10 @@ trait CodeGenExpr {
                 }
             } else {
                 $this->generateExpr($expr->operand);
-                $this->asm->load(X86::RAX, X86::RAX, 0);
+                // `*f()` with f returning `&i32` already has the i32.
+                if (!$this->returnsScalarRef($expr->operand)) {
+                    $this->asm->load(X86::RAX, X86::RAX, 0);
+                }
             }
             return;
         }
@@ -578,12 +606,29 @@ trait CodeGenExpr {
         $this->asm->patch32($jmp_end, $this->asm->pos() - $jmp_end - 4);
     }
 
+    // In a function returning `&i32` the i32 is returned (see isScalarType):
+    // `&e` there produces e.
+    private function generateReturnedValue(mixed $value): void {
+        if ($this->in_ref_return && $value instanceof BorrowNode && !$value->mutable) {
+            $this->generateExpr($value->operand);
+            return;
+        }
+        $this->generateExpr($value);
+    }
+
     private function generateBodyForExpr(array $stmts): void {
         $n = count($stmts);
         for ($i = 0; $i < $n; $i++) {
             $stmt = $stmts[$i];
-            if ($i === $n - 1 && $stmt instanceof ReturnNode && $stmt->value !== null) {
-                $this->generateExpr($stmt->value);
+            // A trailing expression is the block's value; an explicit
+            // `return x;` still leaves the function, even as the last statement.
+            if ($i === $n - 1 && $stmt instanceof ReturnNode && $stmt->value !== null && $stmt->is_tail) {
+                $this->generateReturnedValue($stmt->value);
+            } elseif ($i < $n - 1 && $this->in_ref_return) {
+                // statements before the tail are not the return value
+                $this->in_ref_return = false;
+                $this->generateStmt($stmt);
+                $this->in_ref_return = true;
             } elseif ($i === $n - 1 && $stmt instanceof IfNode) {
                 $this->generateIfExpr($stmt);
             } elseif ($i === $n - 1 && $stmt instanceof IfLetNode) {

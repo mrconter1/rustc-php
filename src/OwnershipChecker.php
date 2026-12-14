@@ -19,6 +19,9 @@ class OwnershipChecker {
         return $this->atLocation($node->line, isset($node->column) ? $node->column : 1);
     }
     private ?string $current_return_type = null;
+    // What the trailing expression of the block being checked must be, when
+    // known: the return type for a function body's final value, else null.
+    private ?string $tail_type = null;
     private ?string $current_module = null;
 
     private function tupleElementTypes(string $type): ?array {
@@ -66,6 +69,7 @@ class OwnershipChecker {
                 'size' => 0,
                 'field_offsets' => [],
                 'module' => $sd->module,
+                'derives_copy' => in_array('Copy', $sd->derives, true),
             ];
         }
         $changed = true;
@@ -101,6 +105,7 @@ class OwnershipChecker {
                 'variants'    => $variants_map,
                 'has_payload' => $has_payload,
                 'size'        => $has_payload ? 16 : 8,
+                'derives_copy' => in_array('Copy', $ed->derives, true),
             ];
         }
 
@@ -319,6 +324,7 @@ class OwnershipChecker {
     private function checkFunction(FunctionNode $fn, ?string $struct_name = null): void {
         $this->vars = [];
         $this->current_return_type = $fn->return_type;
+        $this->tail_type = $fn->return_type;
         $this->current_module = $fn->module;
         foreach ($fn->params as $param) {
             $type = $param['type'];
@@ -350,6 +356,9 @@ class OwnershipChecker {
                     "Cannot assign to immutable variable '{$target->name}'" . $this->loc($stmt) . ""
                 );
             }
+        }
+        if ($target instanceof DerefNode) {
+            $this->requireUnsafeForRawDeref($target->operand, $target->in_unsafe, $stmt);
         }
         if ($target instanceof DerefNode && $target->operand instanceof IdentNode) {
             $name = $target->operand->name;
@@ -384,17 +393,41 @@ class OwnershipChecker {
         }
     }
 
+    // Only the last statement of a block is in tail position; anything before
+    // it produces no value, so its nested tails have no expected type.
     private function checkBody(array $stmts): void {
-        foreach ($stmts as $stmt) {
+        $tail_type = $this->tail_type;
+        $last = count($stmts) - 1;
+        foreach (array_values($stmts) as $i => $stmt) {
+            $this->tail_type = $i === $last ? $tail_type : null;
             $this->checkStmt($stmt);
+        }
+        $this->tail_type = $tail_type;
+    }
+
+    // Checks a loop body or a value-position block whose tail type is unknown.
+    private function checkWithoutTailType(callable $check): void {
+        $saved = $this->tail_type;
+        $this->tail_type = null;
+        try {
+            $check();
+        } finally {
+            $this->tail_type = $saved;
         }
     }
 
     private function checkStmt(mixed $stmt): void {
         if ($stmt instanceof LetNode) {
+            $this->expectType($stmt->value, $stmt->type_name);
             $this->checkExpr($stmt->value);
 
             $expr_type = $this->exprType($stmt->value);
+            // `let r = x;` with `x: &T` binds a reference (exprType derefs).
+            $ref_type = $this->refAwareType($stmt->value);
+            if (str_starts_with($ref_type, '&') && !str_starts_with($ref_type, '&mut ')
+                && ($stmt->type_name === null || !$this->isRawPointerType($stmt->type_name))) {
+                $expr_type = $ref_type;
+            }
             $type = $stmt->type_name ?? $expr_type;
 
             if ($stmt->type_name !== null && $stmt->type_name !== $expr_type && !$this->integerTypesCompatible($stmt->type_name, $expr_type)) {
@@ -429,14 +462,7 @@ class OwnershipChecker {
                 }
             }
 
-            if ($stmt->value instanceof IdentNode && !$this->isCopy($type)) {
-                $src = $stmt->value->name;
-                if (isset($this->vars[$src])) {
-                    $this->vars[$src]['state'] = 'moved';
-                    $this->vars[$src]['moved_to'] = $stmt->name;
-                    $this->vars[$src]['moved_line'] = $stmt->line;
-                }
-            }
+            $this->consume($stmt->value, $stmt->name, $stmt->line);
 
             if (!empty($stmt->bindings)) {
                 $element_types = $this->tupleElementTypes($type);
@@ -480,6 +506,7 @@ class OwnershipChecker {
                 );
             }
 
+            $this->expectType($stmt->value, $var['type']);
             $this->checkExpr($stmt->value);
 
             $expr_type = $this->exprType($stmt->value);
@@ -489,14 +516,7 @@ class OwnershipChecker {
                 );
             }
 
-            if ($stmt->value instanceof IdentNode && !$this->isCopy($expr_type)) {
-                $src = $stmt->value->name;
-                if (isset($this->vars[$src])) {
-                    $this->vars[$src]['state'] = 'moved';
-                    $this->vars[$src]['moved_to'] = $stmt->name;
-                    $this->vars[$src]['moved_line'] = $stmt->line;
-                }
-            }
+            $this->consume($stmt->value, $stmt->name, $stmt->line);
 
             if ($var['state'] === 'moved') {
                 $this->vars[$stmt->name]['state'] = 'owned';
@@ -546,6 +566,7 @@ class OwnershipChecker {
                 }
             }
             $this->checkExpr($stmt->value);
+            $this->consume($stmt->value, 'field ' . $stmt->field_name, $stmt->line);
             return;
         }
 
@@ -553,6 +574,7 @@ class OwnershipChecker {
             $this->checkExpr($stmt->object);
             $this->checkExpr($stmt->index);
             $this->checkExpr($stmt->value);
+            $this->consume($stmt->value, 'an element', $stmt->line);
             $obj_type = $this->exprType($stmt->object);
             $base = $obj_type;
             if (str_starts_with($base, '&mut ')) $base = substr($base, 5);
@@ -566,6 +588,8 @@ class OwnershipChecker {
 
         if ($stmt instanceof DerefAssignNode) {
             $this->checkExpr($stmt->value);
+            $this->consume($stmt->value, 'a dereferenced place', $stmt->line);
+            $this->requireUnsafeForRawDeref($stmt->operand, $stmt->in_unsafe, $stmt);
             if ($stmt->operand instanceof IdentNode) {
                 $name = $stmt->operand->name;
                 if (!isset($this->vars[$name])) {
@@ -599,14 +623,7 @@ class OwnershipChecker {
                     "Type mismatch: cannot assign '$expr_type' to '{$var['type']}' variable '{$stmt->name}'" . $this->loc($stmt) . ""
                 );
             }
-            if ($stmt->value instanceof IdentNode && !$this->isCopy($expr_type)) {
-                $src = $stmt->value->name;
-                if (isset($this->vars[$src])) {
-                    $this->vars[$src]['state'] = 'moved';
-                    $this->vars[$src]['moved_to'] = $stmt->name;
-                    $this->vars[$src]['moved_line'] = $stmt->line;
-                }
-            }
+            $this->consume($stmt->value, $stmt->name, $stmt->line);
             if ($var['state'] === 'moved') {
                 $this->vars[$stmt->name]['state'] = 'owned';
                 $this->vars[$stmt->name]['moved_to'] = null;
@@ -617,13 +634,31 @@ class OwnershipChecker {
 
         if ($stmt instanceof ReturnNode) {
             if ($stmt->value !== null) {
+                // An explicit return must match the function's return type. A
+                // trailing expression is its block's value: it must match only
+                // what that block is known to produce (tail_type), which is the
+                // return type for the function's own final value.
+                $expected = $stmt->is_tail ? $this->tail_type : $this->current_return_type;
+                $this->expectType($stmt->value, $expected);
                 $this->checkExpr($stmt->value);
+                $this->consume($stmt->value, 'the return value', $stmt->line);
 
-                if ($this->current_return_type !== null) {
+                if ($expected !== null) {
                     $expr_type = $this->exprType($stmt->value);
-                    if ($expr_type !== $this->current_return_type && !$this->integerTypesCompatible($this->current_return_type, $expr_type)) {
+                    // exprType sees through a reference variable (auto-deref);
+                    // returning a reference must see the reference itself.
+                    // Shared only: the back end passes a returned `&i32` as its
+                    // value, which a `&mut` caller could not write through.
+                    if (str_starts_with($expected, '&') && !str_starts_with($expected, '&mut ') && $expr_type !== $expected) {
+                        $expr_type = $this->refAwareType($stmt->value);
+                    } elseif (!str_starts_with($expected, '&') && !$this->isRawPointerType($expected)
+                              && str_starts_with($this->refAwareType($stmt->value), '&')) {
+                        // `fn f(x: &i32) -> i32 { x }` needs `*x`.
+                        $expr_type = $this->refAwareType($stmt->value);
+                    }
+                    if ($expr_type !== $expected && !$this->integerTypesCompatible($expected, $expr_type)) {
                         throw new RuntimeException(
-                            "Type mismatch: expected return type '{$this->current_return_type}', got '$expr_type'" . $this->loc($stmt) . ""
+                            "Type mismatch: expected return type '$expected', got '$expr_type'" . $this->loc($stmt) . ""
                         );
                     }
                 }
@@ -648,7 +683,7 @@ class OwnershipChecker {
         if ($stmt instanceof WhileNode) {
             $this->checkExpr($stmt->condition);
             $saved = $this->vars;
-            $this->checkBody($stmt->body);
+            $this->checkWithoutTailType(fn() => $this->checkBody($stmt->body));
             $this->vars = $this->mergeStates($saved, $this->vars);
             return;
         }
@@ -728,14 +763,14 @@ class OwnershipChecker {
                     'moved_line' => null,
                 ];
             }
-            $this->checkBody($stmt->body);
+            $this->checkWithoutTailType(fn() => $this->checkBody($stmt->body));
             $this->vars = $this->mergeStates($saved, $this->vars);
             return;
         }
 
         if ($stmt instanceof LoopNode) {
             $saved = $this->vars;
-            $this->checkBody($stmt->body);
+            $this->checkWithoutTailType(fn() => $this->checkBody($stmt->body));
             $this->vars = $this->mergeStates($saved, $this->vars);
             return;
         }
@@ -822,9 +857,25 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
             return;
         }
 
+        if ($expr instanceof TupleIndexNode) {
+            $this->checkExpr($expr->object);
+            return;
+        }
+
+        if ($expr instanceof TupleLitNode) {
+            foreach ($expr->elements as $e) {
+                $this->checkExpr($e);
+                $this->consume($e, 'a tuple', $expr->line);
+            }
+            return;
+        }
+
         if ($expr instanceof StructLitNode) {
+            $field_types = array_column($this->struct_defs[$expr->struct_name]['fields'] ?? [], 'type', 'name');
             foreach ($expr->fields as $f) {
+                $this->expectType($f['value'], $field_types[$f['name']] ?? null);
                 $this->checkExpr($f['value']);
+                $this->consume($f['value'], "field {$f['name']} of {$expr->struct_name}", $expr->line);
             }
             if (isset($this->struct_defs[$expr->struct_name])) {
                 $sd = $this->struct_defs[$expr->struct_name];
@@ -842,6 +893,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         if ($expr instanceof EnumVariantNode) {
             foreach ($expr->args as $arg) {
                 $this->checkExpr($arg);
+                $this->consume($arg, "{$expr->variant_name}(..)", $expr->line);
             }
             $enum_type = $expr->enum_name;
             if (!isset($this->enum_defs[$enum_type]) && ($expr->enum_name === 'Option' && count($expr->args) === 1)) {
@@ -864,7 +916,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
 
         if ($expr instanceof MatchNode) {
-            $this->checkStmt($expr);
+            $this->checkWithoutTailType(fn() => $this->checkStmt($expr));
             return;
         }
 
@@ -903,6 +955,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
 
         if ($expr instanceof DerefNode) {
             $this->checkExpr($expr->operand);
+            $this->requireUnsafeForRawDeref($expr->operand, $expr->in_unsafe, $expr);
             return;
         }
 
@@ -923,18 +976,24 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
 
         if ($expr instanceof IfNode) {
-            $this->checkStmt($expr);
+            $this->checkWithoutTailType(fn() => $this->checkStmt($expr));
             return;
         }
 
         if ($expr instanceof IfLetNode) {
-            $this->checkStmt($expr);
+            $this->checkWithoutTailType(fn() => $this->checkStmt($expr));
             return;
         }
 
         if ($expr instanceof CallNode) {
-            foreach ($expr->args as $arg) {
+            // Arguments are evaluated left to right and passed by value, so
+            // `f(s, s)` uses `s` after moving it.
+            $param_types = array_column($this->func_sigs[$expr->name]['params'] ?? [], 'type');
+            $this->checkNoUseWhileMutablyBorrowed($expr->args);
+            foreach ($expr->args as $i => $arg) {
+                $this->expectType($arg, $param_types[$i] ?? null);
                 $this->checkExpr($arg);
+                $this->consume($arg, "call to {$expr->name}", $expr->line);
             }
 
             if (in_array($expr->name, ['alloc', 'alloc__alloc', 'alloc::alloc'], true)) {
@@ -944,7 +1003,6 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 if (count($expr->args) !== 1) {
                     throw new RuntimeException("alloc() takes exactly 1 argument" . $this->loc($expr) . "");
                 }
-                $this->checkExpr($expr->args[0]);
                 return;
             }
             if (in_array($expr->name, ['dealloc', 'alloc__dealloc', 'alloc::dealloc'], true)) {
@@ -954,7 +1012,6 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 if (count($expr->args) !== 1) {
                     throw new RuntimeException("dealloc() takes exactly 1 argument" . $this->loc($expr) . "");
                 }
-                $this->checkExpr($expr->args[0]);
                 return;
             }
             if (in_array($expr->name, ['realloc', 'alloc__realloc', 'alloc::realloc'], true)) {
@@ -964,15 +1021,12 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 if (count($expr->args) !== 2) {
                     throw new RuntimeException("realloc() takes exactly 2 arguments" . $this->loc($expr) . "");
                 }
-                $this->checkExpr($expr->args[0]);
-                $this->checkExpr($expr->args[1]);
                 return;
             }
             if ($expr->name === 'Box::new') {
                 if (count($expr->args) !== 1) {
                     throw new RuntimeException("Box::new() takes exactly 1 argument" . $this->loc($expr) . "");
                 }
-                $this->checkExpr($expr->args[0]);
                 return;
             }
             if ($expr->name !== 'exit' && isset($this->func_sigs[$expr->name])) {
@@ -985,7 +1039,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                     );
                 }
                 foreach ($expr->args as $i => $arg) {
-                    $arg_type = $this->exprType($arg);
+                    $arg_type = $this->argType($arg);
                     $param_type = $sig['params'][$i]['type'];
                     if ($arg_type !== $param_type && !$this->integerTypesCompatible($param_type, $arg_type)) {
                         throw new RuntimeException(
@@ -998,9 +1052,11 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
 
         if ($expr instanceof MethodCallNode) {
+            $this->checkNoUseWhileMutablyBorrowed($expr->args);
             $this->checkExpr($expr->receiver);
             foreach ($expr->args as $arg) {
                 $this->checkExpr($arg);
+                $this->consume($arg, "method call {$expr->method_name}", $expr->line);
             }
 
             $receiver_type = $this->exprType($expr->receiver);
@@ -1033,7 +1089,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
             }
 
             foreach ($expr->args as $i => $arg) {
-                $arg_type = $this->exprType($arg);
+                $arg_type = $this->argType($arg);
                 $param_type = str_replace('self', $base_type, $sig['params'][$i + 1]['type']);
                 if ($arg_type !== $param_type && !$this->integerTypesCompatible($param_type, $arg_type)) {
                     throw new RuntimeException("Type mismatch: argument " . ($i + 1) . " of '{$expr->method_name}' expects '$param_type', got '$arg_type'" . $this->loc($expr) . "");
@@ -1051,6 +1107,148 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
             }
             return;
         }
+    }
+
+    // Gives a bare `None` / `Some(x)` / `Ok(x)` / `Err(e)` its concrete type
+    // from what the context expects (a let annotation, a return type, a
+    // parameter), looking through if/match branches to their tail values.
+    // A variant that already has a concrete type is left alone.
+    private function expectType(mixed $expr, ?string $type): void {
+        if ($type === null) return;
+        if ($expr instanceof EnumVariantNode) {
+            $wanted = ['Option' => 'Option<', 'Result' => 'Result<'][$expr->enum_name] ?? null;
+            if ($wanted !== null && str_starts_with($type, $wanted)) {
+                $this->registerBuiltinEnumIf($type);
+                $expr->enum_name = $type;
+            }
+            return;
+        }
+        $bodies = [];
+        if ($expr instanceof IfNode || $expr instanceof IfLetNode) {
+            $bodies = [$expr->then_body, $expr->else_body ?? []];
+        } elseif ($expr instanceof MatchNode) {
+            foreach ($expr->arms as $arm) $bodies[] = $arm->body;
+        }
+        foreach ($bodies as $body) {
+            $last = end($body);
+            if ($last instanceof ReturnNode && $last->value !== null) $this->expectType($last->value, $type);
+            if ($last instanceof IfNode || $last instanceof IfLetNode || $last instanceof MatchNode) {
+                $this->expectType($last, $type);
+            }
+        }
+    }
+
+    // rustc E0503: `f(&mut x, x + 1)`. Arguments are evaluated left to right,
+    // and a variable mutably borrowed by one argument stays borrowed for the
+    // call, so a later argument may not use it. (Found by tools/diff-fuzz.php.)
+    private function checkNoUseWhileMutablyBorrowed(array $args): void {
+        $borrowed = [];
+        foreach ($args as $arg) {
+            foreach ($borrowed as $name => $line) {
+                if ($this->mentions($arg, $name)) {
+                    throw new RuntimeException("Cannot use '$name' because it was mutably borrowed" . $this->loc($arg));
+                }
+            }
+            if ($arg instanceof BorrowNode && $arg->mutable && $arg->operand instanceof IdentNode) {
+                $borrowed[$arg->operand->name] = $arg->line;
+            }
+        }
+    }
+
+    private function mentions(mixed $node, string $name): bool {
+        if ($node instanceof IdentNode) return $node->name === $name;
+        if (is_object($node)) {
+            foreach (get_object_vars($node) as $v) if ($this->mentions($v, $name)) return true;
+            return false;
+        }
+        if (is_array($node)) {
+            foreach ($node as $v) if ($this->mentions($v, $name)) return true;
+        }
+        return false;
+    }
+
+    // rustc E0133: reading or writing through a raw pointer is only allowed
+    // inside `unsafe { }` or an `unsafe fn`.
+    private function requireUnsafeForRawDeref(mixed $operand, bool $in_unsafe, mixed $node): void {
+        if ($in_unsafe) return;
+        if ($this->isRawPointerType($this->objectType($operand))) {
+            throw new RuntimeException(
+                "Dereference of raw pointer requires an unsafe block or unsafe fn" . $this->loc($node)
+            );
+        }
+    }
+
+    // $expr is used by value (passed, stored, returned). For a non-Copy value
+    // that is a move: a variable becomes unusable, and a place reached through
+    // a reference cannot be moved out of at all (rustc E0507).
+    private function consume(mixed $expr, string $moved_to, int $line): void {
+        if ($expr instanceof IdentNode) {
+            $name = $expr->name;
+            if (isset($this->vars[$name]) && !$this->isCopy($this->vars[$name]['type'])) {
+                $this->vars[$name]['state'] = 'moved';
+                $this->vars[$name]['moved_to'] = $moved_to;
+                $this->vars[$name]['moved_line'] = $line;
+            }
+            return;
+        }
+        if (!($expr instanceof DerefNode || $expr instanceof FieldAccessNode || $expr instanceof IndexNode)) return;
+        $type = $this->exprType($expr);
+        if ($this->isCopy($type)) return;
+        $behind = $this->referenceBehind($expr);
+        if ($behind !== null) {
+            throw new RuntimeException(
+                "Cannot move out of " . $this->placeText($expr) . " which is behind a $behind reference" . $this->loc($expr)
+            );
+        }
+        if ($expr instanceof IndexNode) {
+            throw new RuntimeException("Cannot move out of index of '" . $this->exprType($expr->object) . "'" . $this->loc($expr));
+        }
+    }
+
+    // 'shared' or 'mutable' when the place is reached through a reference, else null.
+    private function referenceBehind(mixed $place): ?string {
+        if ($place instanceof DerefNode) {
+            $t = $this->objectType($place->operand);
+            if (str_starts_with($t, '&mut ')) return 'mutable';
+            if (str_starts_with($t, '&')) return 'shared';
+            return $this->referenceBehind($place->operand);
+        }
+        if ($place instanceof FieldAccessNode || $place instanceof IndexNode) {
+            $object = $place->object;
+            $t = $this->objectType($object);
+            if (str_starts_with($t, '&mut ')) return 'mutable';
+            if (str_starts_with($t, '&')) return 'shared';
+            return $this->referenceBehind($object);
+        }
+        return null;
+    }
+
+    // The type an argument is passed as. A variable holding `&T` is passed as
+    // `&T`, while exprType would report `T` for it (which suits field access).
+    // An exact reference match is used when the parameter wants one; other
+    // callers compare against exprType as before.
+    private function argType(mixed $arg): string {
+        if ($arg instanceof IdentNode && isset($this->vars[$arg->name])) {
+            $declared = $this->vars[$arg->name]['type'];
+            if (str_starts_with($declared, '&')) return $declared;
+        }
+        return $this->exprType($arg);
+    }
+
+    // The declared type of a variable (exprType strips references from names).
+    private function objectType(mixed $object): string {
+        if ($object instanceof IdentNode && isset($this->vars[$object->name])) {
+            return $this->vars[$object->name]['type'];
+        }
+        return $this->exprType($object);
+    }
+
+    private function placeText(mixed $place): string {
+        if ($place instanceof IdentNode) return "`{$place->name}`";
+        if ($place instanceof DerefNode) return '`*' . trim($this->placeText($place->operand), '`') . '`';
+        if ($place instanceof FieldAccessNode) return '`' . trim($this->placeText($place->object), '`') . ".{$place->field_name}`";
+        if ($place instanceof IndexNode) return '`' . trim($this->placeText($place->object), '`') . '[..]`';
+        return 'a value';
     }
 
     private function mergeStates(array $before, array $after): array {
@@ -1073,14 +1271,55 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         if (str_starts_with($type, '&mut ')) return false;
         if (str_starts_with($type, '&')) return true;
         if (in_array($type, ['i32', 'bool'], true) || in_array($type, self::INT_PRIMITIVES, true)) return true;
-        if (isset($this->enum_defs[$type])) return true;
+        // A struct or enum is Copy only when it derives Copy, and then only if
+        // everything it holds is Copy too (for a generic type that is the
+        // implied `T: Copy` bound). Option<T> and Result<T, E> are Copy when
+        // their payloads are.
+        if (isset($this->enum_defs[$type])) {
+            $def = $this->enum_defs[$type];
+            $builtin = str_starts_with($type, 'Option<') || str_starts_with($type, 'Result<');
+            if (!$builtin && empty($def['derives_copy'])) return false;
+            foreach ($def['variants'] as $v) {
+                foreach ($v['fields'] as $field_type) {
+                    if (!$this->isCopy($field_type)) return false;
+                }
+            }
+            return true;
+        }
         if (isset($this->struct_defs[$type])) {
+            if (empty($this->struct_defs[$type]['derives_copy'])) return false;
             foreach ($this->struct_defs[$type]['fields'] as $f) {
                 if (!$this->isCopy($f['type'])) return false;
             }
             return true;
         }
-        return false;
+        if (str_starts_with($type, '(') && str_ends_with($type, ')') && $type !== '()') {
+            $elements = $this->tupleElementTypes($type);
+            if ($elements === null) return false;
+            foreach ($elements as $t) {
+                if (!$this->isCopy($t)) return false;
+            }
+            return true;
+        }
+        return $type === '()';
+    }
+
+    // The type of an expression that may be a reference variable, keeping its
+    // `&`: `x` with `x: &i32` is `&i32` here (exprType says `i32`). Looks
+    // through the tails of if / if let / match.
+    private function refAwareType(mixed $expr): string {
+        if ($expr instanceof IdentNode && isset($this->vars[$expr->name])) return $this->vars[$expr->name]['type'];
+        $tails = [];
+        if ($expr instanceof IfNode || $expr instanceof IfLetNode) $tails = [$expr->then_body, $expr->else_body ?? []];
+        if ($expr instanceof MatchNode) $tails = array_map(fn($arm) => $arm->body, $expr->arms);
+        $types = [];
+        foreach ($tails as $body) {
+            $last = $body ? end($body) : null;
+            if ($last instanceof ReturnNode && $last->is_tail && $last->value !== null) $types[] = $this->refAwareType($last->value);
+        }
+        $types = array_unique($types);
+        if (count($types) === 1) return $types[0];
+        return $this->exprType($expr);
     }
 
     private function exprType(mixed $expr): string {
@@ -1092,6 +1331,11 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
         }
         if ($expr instanceof TupleIndexNode) {
             $obj_type = $this->exprType($expr->object);
+            // `.0` on a tuple struct is its field named "0".
+            $struct = preg_replace('/^&(mut )?/', '', $obj_type);
+            if (isset($this->struct_defs[$struct])) {
+                return $this->exprType(new FieldAccessNode($expr->object, (string)$expr->index, $expr->line));
+            }
             $elements = $this->tupleElementTypes($obj_type);
             if ($elements !== null && isset($elements[$expr->index])) return $elements[$expr->index];
             return 'i32';
@@ -1165,7 +1409,7 @@ $is_int_match = ($base_type === 'i32' && $has_int_arm && array_reduce($stmt->arm
                 if ($inner === '&String' || $inner === '&mut String') return '&str';
                 return $prefix . $inner;
             }
-            return $prefix . 'i32';
+            return $prefix . $this->exprType($expr->operand);
         }
         if ($expr instanceof DerefNode) {
             $inner_type = $this->exprType($expr->operand);

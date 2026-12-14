@@ -3,6 +3,7 @@
 // stdout: 11
 // exit: 11
 
+#[derive(Clone, Copy)]
 struct Point {
     x: i32,
     y: i32,

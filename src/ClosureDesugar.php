@@ -96,7 +96,7 @@ class ClosureDesugar {
             return new DerefAssignNode(
                 $this->rewriteExpr($stmt->operand, $scope, $closure_vars),
                 $this->rewriteExpr($stmt->value, $scope, $closure_vars),
-                $stmt->line
+                $stmt->line, $stmt->in_unsafe
             );
         }
 
@@ -116,7 +116,7 @@ class ClosureDesugar {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->rewriteExpr($stmt->value, $scope, $closure_vars) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
 
@@ -259,7 +259,7 @@ class ClosureDesugar {
         }
 
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExpr($expr->operand, $scope, $closure_vars), $expr->line);
+            return new DerefNode($this->rewriteExpr($expr->operand, $scope, $closure_vars), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof CastNode) {
             return new CastNode($this->rewriteExpr($expr->expr, $scope, $closure_vars), $expr->target_type, $expr->line);
@@ -347,7 +347,11 @@ class ClosureDesugar {
         if (empty($fields)) {
             $fields[] = ['name' => '_dummy', 'type' => 'i32'];
         }
-        $this->new_structs[] = new StructDefNode($struct_name, $fields, $node->line);
+        // A Rust closure is Copy when everything it captures is; the checker's
+        // field check then decides, as it does for any derived Copy.
+        $env = new StructDefNode($struct_name, $fields, $node->line);
+        $env->derives = ['Clone', 'Copy'];
+        $this->new_structs[] = $env;
 
         // Rewrite closure body: replace captured idents with __env.field
         $fn_body = $this->rewriteClosureBody($node->body, $captures, $param_names);
@@ -521,7 +525,7 @@ class ClosureDesugar {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->rewriteClosureExpr($stmt->value, $captures, $lb) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {
@@ -621,7 +625,7 @@ class ClosureDesugar {
             return new BorrowNode($this->rewriteClosureExpr($expr->operand, $captures, $lb), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteClosureExpr($expr->operand, $captures, $lb), $expr->line);
+            return new DerefNode($this->rewriteClosureExpr($expr->operand, $captures, $lb), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof CastNode) {
             return new CastNode($this->rewriteClosureExpr($expr->expr, $captures, $lb), $expr->target_type, $expr->line);

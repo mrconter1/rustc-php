@@ -4,6 +4,6 @@
 fn main() {
     let mut x: i32 = 42;
     let p: *mut i32 = &mut x as *mut i32;
-    let v = *p;
+    let v = unsafe { *p };
     println!("{}", v);
 }

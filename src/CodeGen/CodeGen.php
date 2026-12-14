@@ -486,6 +486,11 @@ class CodeGen {
     }
 
     private ?int $sret_param_offset = null;
+    // The function returns `&` to a scalar, which is passed as the value
+    // (see isScalarType); in_ref_return is set while its return value is
+    // generated, so a returned `&e` produces e.
+    private bool $scalar_ref_return = false;
+    private bool $in_ref_return = false;
 
     private function generateFunction(FunctionNode $fn, ?string $mangled_name = null, ?string $struct_name = null): void {
         $name = $mangled_name ?? $fn->name;
@@ -500,6 +505,8 @@ class CodeGen {
         if ($struct_name !== null && $return_type !== null) {
             $return_type = str_replace('self', $struct_name, $return_type);
         }
+        $this->scalar_ref_return = $return_type !== null && $this->valueOfReturn($return_type) !== $return_type;
+        $this->in_ref_return = false;
         $params = $fn->params;
         if ($return_type !== null && isset($this->struct_defs[$return_type]) && $this->struct_defs[$return_type]['size'] > 16) {
             $params = array_merge([['name' => '.sret', 'type' => '*mut u8']], $params);
@@ -657,6 +664,19 @@ class CodeGen {
             if ($stmt instanceof ExprStmtNode) {
                 $this->collectMatchSlotsFromExpr($stmt->expr);
             }
+            // A match can also be an assigned or printed value
+            // (`v = match x { .. };`, found by tools/diff-fuzz.php).
+            if ($stmt instanceof AssignNode || $stmt instanceof CompoundAssignNode
+                || $stmt instanceof FieldAssignNode || $stmt instanceof DerefAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof IndexAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->index);
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof PrintlnNode) {
+                foreach ($stmt->parts as $part) if (!is_string($part)) $this->collectMatchSlotsFromExpr($part);
+            }
         }
     }
 
@@ -791,6 +811,20 @@ class CodeGen {
             if ($stmt instanceof MatchNode) $this->registerMatchSlot($stmt);
             if ($stmt instanceof ReturnNode && $stmt->value !== null) $this->collectMatchSlotsFromExpr($stmt->value);
             if ($stmt instanceof ExprStmtNode) $this->collectMatchSlotsFromExpr($stmt->expr);
+            // Values of assignments and printed values can hold a match too
+            // (`v = match x { .. };` crashed code generation; found by
+            // tools/diff-fuzz.php).
+            if ($stmt instanceof AssignNode || $stmt instanceof CompoundAssignNode
+                || $stmt instanceof FieldAssignNode || $stmt instanceof DerefAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof IndexAssignNode) {
+                $this->collectMatchSlotsFromExpr($stmt->index);
+                $this->collectMatchSlotsFromExpr($stmt->value);
+            }
+            if ($stmt instanceof PrintlnNode) {
+                foreach ($stmt->parts as $part) if (!is_string($part)) $this->collectMatchSlotsFromExpr($part);
+            }
             if ($stmt instanceof IfNode) {
                 $this->collectMatchSlotsFromExpr($stmt->condition);
                 $this->collectMatchSlotsFromStmts($stmt->then_body);

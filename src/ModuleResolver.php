@@ -3,6 +3,8 @@
 require_once __DIR__ . '/Token.php';
 require_once __DIR__ . '/Lexer.php';
 require_once __DIR__ . '/Parser.php';
+require_once __DIR__ . '/Syntax/Lowering.php';
+require_once __DIR__ . '/Syntax/CrateExpander.php';
 require_once __DIR__ . '/Ast.php';
 
 class ModuleResolver {
@@ -17,11 +19,37 @@ class ModuleResolver {
 
         $this->module_tree = $this->loadModuleTree($root_file, '');
 
+        // A program that defines macros is expanded first, by the same
+        // expander that reproduces rustc's expansion of core.
+        if (getenv('RUSTC_PHP_FRONTEND') !== 'old' && $this->definesMacros($this->module_tree)) {
+            $this->expander = new CrateExpander();
+            $this->expander->load($root_file);
+            $this->expander->expandAll();
+            $s = $this->expander->stats;
+            if ($s['no_rule'] || $s['bad_output'] || $s['bad_definition'] || $s['too_deep']) {
+                $reason = array_key_first($this->expander->failures);
+                $macro = array_key_first($this->expander->failures[$reason]);
+                throw new RuntimeException("Macro expansion failed for $macro!: $reason");
+            }
+        }
+
         $this->parseAllModules($this->module_tree);
 
         $import_maps = $this->resolveImports($this->module_tree);
 
         return $this->flatten($this->module_tree, $import_maps);
+    }
+
+    private ?CrateExpander $expander = null;
+
+    private function definesMacros(array $tree): bool {
+        foreach ($tree['tokens'] as $t) {
+            if ($t->type === Token::MACRO && $t->value === 'macro_rules') return true;
+        }
+        foreach ($tree['children'] as $child) {
+            if ($this->definesMacros($child)) return true;
+        }
+        return false;
     }
 
     private function readSource(string $file): string {
@@ -285,8 +313,21 @@ class ModuleResolver {
         $this->collectImportedNames($tree, $extra_struct, $extra_enum);
 
         $tokens = $tree['tokens'];
-        $parser = new Parser($tokens, $extra_struct, $extra_enum);
-        $tree['ast'] = $parser->parse();
+        if (getenv('RUSTC_PHP_FRONTEND') === 'old') {
+            // The original subset parser, kept as the reference the lowering
+            // is checked against (tests: lowering/suite).
+            $parser = new Parser($tokens, $extra_struct, $extra_enum);
+            $tree['ast'] = $parser->parse();
+        } else {
+            // The full-grammar parser, lowered to the AST the back end takes;
+            // with macros expanded when the program defines any.
+            if ($this->expander !== null && isset($this->expander->contexts[$tree['file']])) {
+                $last = end($tokens);
+                $tokens = [...$this->expander->expandedTokens($tree['file'], false), new Token(Token::EOF, null, $last->line, $last->column)];
+            }
+            $syntax = (new SynParser($tokens))->parseFile();
+            $tree['ast'] = (new Lowering($extra_struct, $extra_enum))->lower($syntax, $tokens);
+        }
 
         foreach ($tree['children'] as &$child) {
             $this->parseAllModules($child);
@@ -391,12 +432,16 @@ class ModuleResolver {
                 ];
             }
             $struct_module = $prefix === '' ? null : $prefix;
-            $all_structs[] = new StructDefNode($mangled_name, $fields, $sd->line, $sd->type_params, $sd->is_pub, $struct_module);
+            $new_sd = new StructDefNode($mangled_name, $fields, $sd->line, $sd->type_params, $sd->is_pub, $struct_module);
+            $new_sd->derives = $sd->derives;
+            $all_structs[] = $new_sd;
         }
 
         foreach ($ast->enums as $ed) {
             $mangled_name = $prefix === '' ? $ed->name : $prefix . '__' . $ed->name;
-            $all_enums[] = new EnumDefNode($mangled_name, $ed->variants, $ed->line, $ed->is_pub);
+            $new_ed = new EnumDefNode($mangled_name, $ed->variants, $ed->line, $ed->is_pub);
+            $new_ed->derives = $ed->derives;
+            $all_enums[] = $new_ed;
         }
 
         foreach ($ast->functions as $fn) {
@@ -502,7 +547,7 @@ class ModuleResolver {
             return new DerefAssignNode(
                 $this->rewriteExpr($stmt->operand, $name_map, $prefix),
                 $this->rewriteExpr($stmt->value, $name_map, $prefix),
-                $stmt->line
+                $stmt->line, $stmt->in_unsafe
             );
         }
         if ($stmt instanceof IndexAssignNode) {
@@ -516,7 +561,7 @@ class ModuleResolver {
         if ($stmt instanceof ReturnNode) {
             return new ReturnNode(
                 $stmt->value !== null ? $this->rewriteExpr($stmt->value, $name_map, $prefix) : null,
-                $stmt->line
+                $stmt->line, $stmt->is_tail
             );
         }
         if ($stmt instanceof ExprStmtNode) {
@@ -683,7 +728,7 @@ class ModuleResolver {
             return new BorrowNode($this->rewriteExpr($expr->operand, $name_map, $prefix), $expr->mutable, $expr->line);
         }
         if ($expr instanceof DerefNode) {
-            return new DerefNode($this->rewriteExpr($expr->operand, $name_map, $prefix), $expr->line);
+            return new DerefNode($this->rewriteExpr($expr->operand, $name_map, $prefix), $expr->line, $expr->in_unsafe);
         }
         if ($expr instanceof CastNode) {
             return new CastNode($this->rewriteExpr($expr->expr, $name_map, $prefix), $expr->target_type, $expr->line);

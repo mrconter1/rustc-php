@@ -7,7 +7,7 @@ struct Box<T> {
     value: T,
 }
 
-impl<T> Box<T> {
+impl<T: Copy> Box<T> {
     fn new(v: T) -> Box<T> {
         Box { value: v }
     }
@@ -26,7 +26,7 @@ impl Double for i32 {
     }
 }
 
-fn double_or_zero<T: Double>(b: &Box<T>) -> i32 {
+fn double_or_zero<T: Double + Copy>(b: &Box<T>) -> i32 {
     let x = b.get();
     x.double()
 }
